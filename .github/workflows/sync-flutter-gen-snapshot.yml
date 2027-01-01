@@ -23,7 +23,7 @@ jobs:
     outputs:
       matrix_json: ${{ steps.resolve.outputs.matrix_json }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Resolve target Flutter engine hashes
         id: resolve
         env:
@@ -90,7 +90,7 @@ jobs:
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Install host build dependencies
         run: |
           sudo apt-get update -qq
@@ -116,7 +116,7 @@ jobs:
       matrix:
         engine: ${{ fromJson(needs.discover-engines.outputs.matrix_json) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v4
         with:
           pattern: gen-snapshot-${{ matrix.engine }}-*

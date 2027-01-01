@@ -91,7 +91,7 @@ jobs:
             run_full_gates: "false"
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.meta.outputs.tag }}
           fetch-depth: 0
@@ -166,7 +166,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.meta.outputs.tag }}
 
@@ -259,7 +259,7 @@ jobs:
             mode: macos_metal_zero_license
     steps:
       - name: Checkout exact release tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.meta.outputs.tag }}
 
@@ -426,7 +426,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository with full tags
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.meta.outputs.tag }}
           fetch-depth: 0
