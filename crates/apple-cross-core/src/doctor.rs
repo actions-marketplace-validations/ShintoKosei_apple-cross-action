@@ -301,6 +301,10 @@ pub fn run_doctor(cfg: &DoctorConfig) -> Result<DoctorReport, String> {
     for (label, cands) in tool_specs {
         tools.insert((*label).to_string(), find_in_path_with(cands, &env_map));
     }
+    tools.insert(
+        "usbmuxd".to_string(),
+        find_in_path_with(&["usbmuxd"], &env_map),
+    );
 
     let mut sdks = BTreeMap::new();
     let mut diagnostics: Vec<DoctorDiagnostic> = Vec::new();
@@ -332,7 +336,77 @@ pub fn run_doctor(cfg: &DoctorConfig) -> Result<DoctorReport, String> {
                     });
                 }
             }
+            // Check SDK libc++ `_LIBCPP_VERSION` vs resolved host `clang` major version
+            if st.exists {
+                let cfg_hdr = Path::new(&st.path).join("usr/include/c++/v1/__config");
+                if let (Ok(cfg_txt), Some(Some(clang_bin))) =
+                    (fs::read_to_string(&cfg_hdr), tools.get("clang"))
+                {
+                    if let Some(libcpp_ver) = cfg_txt.lines().find_map(|ln| {
+                        let tr = ln.trim();
+                        tr.strip_prefix("#define _LIBCPP_VERSION ")
+                            .and_then(|v| v.split_whitespace().next())
+                            .and_then(|v| v.parse::<u32>().ok())
+                    }) {
+                        let libcpp_major = if libcpp_ver >= 100_000 {
+                            libcpp_ver / 10_000
+                        } else {
+                            libcpp_ver / 1_000
+                        };
+                        if let Ok(out) = std::process::Command::new(clang_bin)
+                            .arg("--version")
+                            .output()
+                        {
+                            let vstr = String::from_utf8_lossy(&out.stdout);
+                            if let Some(clang_major) = vstr
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .windows(2)
+                                .find(|w| w[0] == "version")
+                                .and_then(|w| w[1].split('.').next())
+                                .and_then(|m| m.parse::<u32>().ok())
+                            {
+                                if libcpp_major > clang_major + 2 {
+                                    diagnostics.push(DoctorDiagnostic {
+                                        severity: "warning".to_string(),
+                                        code: "LIBCPP_CLANG_VERSION_SKEW".to_string(),
+                                        file: String::new(),
+                                        line: 1,
+                                        message: format!(
+                                            "{k} bundles libc++ {libcpp_major} (_LIBCPP_VERSION={libcpp_ver}), which exceeds host clang {clang_major} compatibility window (upgrade to clang >= {})",
+                                            libcpp_major.saturating_sub(2)
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             sdks.insert(k, st);
+        }
+    }
+
+    // Linux `usbmuxd` 64 KB USB packet bug advisory when `usbmuxd` is installed without `APPLE_CROSS_USBMUXD_PATCHED=1`
+    if cfg!(target_os = "linux")
+        && !is_harmonyos
+        && tools.get("usbmuxd").and_then(|x| x.as_ref()).is_some()
+        && env_map.get("APPLE_CROSS_USBMUXD_PATCHED").map(|s| s.as_str()) != Some("1")
+    {
+        if let Some(Some(mux_bin)) = tools.get("usbmuxd") {
+            if let Ok(meta) = fs::metadata(mux_bin) {
+                if meta.len() > 0 && mux_bin.starts_with("/usr/sbin/") {
+                    diagnostics.push(DoctorDiagnostic {
+                        severity: "info".to_string(),
+                        code: "LINUX_USBMUXD_64KB_ADVISORY".to_string(),
+                        file: String::new(),
+                        line: 1,
+                        message: format!(
+                            "Distro usbmuxd ({mux_bin}) may hit the 64 KB USB packet ceiling (`65536 > 65535`) during large .ipa installs; prefer patched usbmuxd >= 1.1.1+git2025 or pymobiledevice3 RSD tunnel"
+                        ),
+                    });
+                }
+            }
         }
     }
 

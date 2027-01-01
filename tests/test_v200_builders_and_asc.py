@@ -329,6 +329,7 @@ def test_flutter_gen_snapshot_three_tiers_and_aot_debug_paths(
     darwin_snap.write_bytes(b"darwin-snap")
     r3 = flutter_ios_builder.resolve_ios_gen_snapshot(
         eng,
+        companion_repo="",
         tool_cache_dir=tmp_path / "tc-tier3",
         flutter_engine_cache_dir=eng_cache,
         ikernel_path=str(ikernel_bin),
@@ -713,7 +714,7 @@ def test_f39_federated_dart_plugin_discovery_and_registrant_generation(
         "  path_provider_foundation:\n"
         "    dependency: transitive\n"
         "    source: hosted\n"
-        '    version: "2.6.0"\n'
+        '    version: "3.0.0"\n'
         "  url_launcher_ios:\n"
         "    dependency: transitive\n"
         "    source: hosted\n"

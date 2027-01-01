@@ -66,7 +66,7 @@ fn cli_version_reports_schema_40_and_all_subcommands() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
     assert_eq!(v["name"], "apple-cross-core");
-    assert_eq!(v["version"], "2.1.0");
+    assert_eq!(v["version"], "3.0.1");
     assert_eq!(v["schema_version"], 40);
     let subs: Vec<&str> = v["subcommands"]
         .as_array()
@@ -100,14 +100,29 @@ fn cli_version_reports_schema_40_and_all_subcommands() {
         "gpu-mega-compile",
         "gpu-hybrid-compile",
         "gpu-prelink",
+        "gpu-direct-link",
         "gpu-build-project",
         "gpu-daemon",
+        "sdk-symtab",
+        "lsp-bsp",
         "shader-compile",
         "shader-matrix",
+        "build-lean",
+        "build-lean-rust",
+        "linker-probe",
+        "batch",
+        "runner-probe",
+        "release-gate",
+        "mobile-bridge",
+        "polyglot-build",
+        "formal-verify",
+        "worker-node",
+        "xpu-cc",
+        "rust-gpu-cc",
     ] {
         assert!(subs.contains(&expected), "missing subcommand {expected}");
     }
-    assert_eq!(subs.len(), 29);
+    assert_eq!(subs.len(), 55);
 }
 
 #[test]
@@ -226,7 +241,7 @@ fn cli_platform_suffixed_core_stem_runs_cli_not_driver() {
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
-    assert_eq!(v["version"], "2.1.0");
+    assert_eq!(v["version"], "3.0.1");
 
     let _ = fs::remove_dir_all(&tmp);
 }

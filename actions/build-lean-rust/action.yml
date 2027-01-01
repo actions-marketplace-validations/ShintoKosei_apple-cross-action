@@ -1,0 +1,91 @@
+name: "Build Lean 4 & Zero-Copy SIMD Rust for All 5 Apple OSes"
+author: "ShintoKosei"
+description: "Compile decoupled Lean 4, #![no_std] SIMD Rust, or fused Lean+Rust into Zero-lld .dmg, .ipa, .dylib, .framework, or 5-OS .xcframework."
+
+inputs:
+  project-dir:
+    description: "Path to directory containing Lean 4 (.lean / generated .c) and/or #![no_std] Rust (.rs) sources."
+    required: true
+  stack:
+    description: "Decoupled language stack selector: 'lean-rust' (Zero-Copy Fusion), 'lean-only', or 'rust-only'."
+    required: false
+    default: "lean-rust"
+  arch:
+    description: "Decoupled target CPU slice selector: 'arm64', 'x86_64', or 'universal' (arm64 + x86_64)."
+    required: false
+    default: "arm64"
+  runtime-profile:
+    description: "Decoupled Lean 4 runtime selector: 'auto', 'turbo' (Slab + Persistent Pool), 'nano' (Pure-GPU C99), 'external', or 'none' (runtime-free dylib/archive)."
+    required: false
+    default: "auto"
+  platform:
+    description: "Target Apple OS: 'macos', 'ios', 'iossimulator', 'tvos', 'watchos', 'xros', or 'all' (for xcframework)."
+    required: false
+    default: "macos"
+  deployment-target:
+    description: "Minimum OS deployment target (e.g. '15.0' on macOS, '16.0' on iOS; auto-defaulted when empty)."
+    required: false
+    default: ""
+  output-format:
+    description: "Deliverable format: 'xcframework', 'dmg', 'ipa', 'dylib', 'framework', 'staticlib', or 'executable'."
+    required: false
+    default: "xcframework"
+  module-name:
+    description: "Module / framework / app bundle name (e.g. 'SyncVaultCore')."
+    required: false
+    default: "SyncVaultCore"
+  bundle-id:
+    description: "CFBundleIdentifier used for ad-hoc or certificate codesigning."
+    required: false
+    default: "org.leanprover.syncvault"
+  rust-sources:
+    description: "Optional comma-separated explicit Rust (.rs) data-plane source file paths."
+    required: false
+    default: ""
+  install-name:
+    description: "Optional LC_ID_DYLIB install name for 'dylib' / 'framework' output (defaults to '@rpath/lib<Module>.dylib' or '@rpath/<Module>.framework/...')."
+    required: false
+    default: ""
+  dyld-format:
+    description: "Target Darwin dyld fixup format: 'auto', 'chained' (dyld4), 'legacy' (dyld2/dyld3 LC_DYLD_INFO_ONLY), or 'dual'."
+    required: false
+    default: "auto"
+  sdk-root:
+    description: "Optional Apple SDK root directory containing MacOSX.sdk / iPhoneOS.sdk / AppleTVOS.sdk / WatchOS.sdk / XROS.sdk."
+    required: false
+    default: ""
+  emit-swiftui-sample:
+    description: "Emit a ready-to-compile SwiftUI View + FFI bridge sample (<Module>SwiftUISample.swift) into output-dir."
+    required: false
+    default: "true"
+  output-dir:
+    description: "Directory where built artifacts, C/Swift headers, module.modulemap, and SwiftUI sample are written."
+    required: false
+    default: "dist-lean-rust"
+  verify-output:
+    description: "Run mountless pure-Rust verify-artifact audit on generated .dmg / .ipa / .dylib / .framework."
+    required: false
+    default: "true"
+
+outputs:
+  artifact-path:
+    description: "Path to the built primary artifact (.xcframework, .dmg, .ipa, .dylib, .framework, .a, or executable)."
+  artifact-bytes:
+    description: "Byte size of the generated primary artifact."
+  bridge-header-path:
+    description: "Path to the generated C/ObjC/Swift FFI bridge header."
+  modulemap-path:
+    description: "Path to the generated Clang/Swift module.modulemap."
+  swift-kit-path:
+    description: "Path to the generated Swift wrapper file."
+  swiftui-sample-path:
+    description: "Path to the generated SwiftUI integration sample file (when emit-swiftui-sample is true)."
+  runtime-used:
+    description: "Effective runtime engine linked into the artifact (e.g. 'libleanrt-turbo+rust-nostd-simd', 'nano', 'none')."
+  zero-lld-direct-linked:
+    description: "'true' when linked 100% in memory via Stage-3 Zero-lld Direct Linker without invoking ld64.lld."
+
+runs:
+  using: "node24"
+  main: "../../dist/build-lean-rust-main.mjs"
+  post: "../../dist/post.mjs"

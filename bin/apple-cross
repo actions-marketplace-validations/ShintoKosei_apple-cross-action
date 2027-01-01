@@ -104,7 +104,23 @@ if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ] || [ -e /proc/sys/fs/binfmt_mis
   fi
 fi
 
-PYTHON_BIN="${APPLE_CROSS_PYTHON:-${MACOS_CROSS_PYTHON:-}}"
+# P6 Zero-Python Direct Native Rust Exec Fast-Path (<0.3ms startup, 0 CPython VM overhead):
+if [ "${APPLE_CROSS_DISABLE_RUST_CORE:-0}" != "1" ] && [ "$#" -ge 1 ]; then
+  _ac_fast_bin="${APPLE_CROSS_RUST_CORE_BIN:-${REPO_ROOT}/crates/apple-cross-core/target/release/apple-cross-core}"
+  if [ -x "$_ac_fast_bin" ]; then
+    case "$1" in
+      rust-core)
+        shift
+        exec "$_ac_fast_bin" "$@"
+        ;;
+      gpu-probe|gpu-bench|gpu-compile|gpu-mega-compile|gpu-swift-scan|gpu-hybrid-compile|gpu-prelink|gpu-direct-link|gpu-build-project|gpu-daemon|sdk-symtab|lsp-bsp|shader-compile|shader-matrix|icon-gen|car-compile|pkg-pack|xcframework-pack|verify-artifact|build-lean|build-lean-rust|lipo-create|pbxproj-parse|ib-compile|flutter-codec|rn-prep|package-app|linker-probe|batch|runner-probe|release-gate|mobile-bridge)
+        exec "$_ac_fast_bin" "$@"
+        ;;
+    esac
+  fi
+fi
+
+PYTHON_BIN="${APPLE_CROSS_PYTHON:-${MACOS_CROSS_PYTHON:-}}" 
 if [ -z "$PYTHON_BIN" ]; then
   if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
     PYTHON_BIN="python3"

@@ -327,6 +327,150 @@ def _host_cache_tag() -> str:
     return f"{os_tag}-{get_host_arch()}"
 
 
+def detect_effective_runner_vcpus() -> int:
+    """Return cgroup v1/v2 quota-aware maximum logical vCPUs to saturate runner without OOM thrashing."""
+    logical = os.cpu_count() or 2
+    if sys.platform.startswith("linux"):
+        try:
+            p2 = Path("/sys/fs/cgroup/cpu.max")
+            if p2.is_file():
+                parts = p2.read_text(encoding="utf-8", errors="ignore").split()
+                if len(parts) >= 2 and parts[0] != "max":
+                    q, per = float(parts[0]), float(parts[1])
+                    if q > 0 and per > 0:
+                        import math
+                        return max(1, min(logical, int(math.ceil(q / per))))
+            p1_q = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+            p1_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+            if p1_q.is_file() and p1_p.is_file():
+                q = float(p1_q.read_text(encoding="utf-8", errors="ignore").strip())
+                per = float(p1_p.read_text(encoding="utf-8", errors="ignore").strip())
+                if q > 0 and per > 0:
+                    import math
+                    return max(1, min(logical, int(math.ceil(q / per))))
+        except Exception:
+            pass
+    return max(1, logical)
+
+
+def _prebuilt_release_asset_name(*, sys_platform: str | None = None, host_arch: str | None = None, environ: Mapping[str, str] | None = None) -> str | None:
+    env = os.environ if environ is None else environ
+    raw_plat = ("win32" if os.name == "nt" else sys.platform) if sys_platform is None else sys_platform
+    plat = raw_plat.strip().lower()
+    arch = (get_host_arch() if host_arch is None else host_arch).strip().lower()
+    if plat in ("win32", "windows", "nt", "cygwin", "msys"):
+        if arch in ("x86_64", "amd64"):
+            return "apple-cross-core-windows-x86_64.exe"
+        if arch in ("aarch64", "arm64"):
+            return "apple-cross-core-windows-arm64.exe"
+    if plat == "darwin":
+        if arch in ("aarch64", "arm64"):
+            return "apple-cross-core-macos-arm64"
+        if arch in ("x86_64", "amd64"):
+            return "apple-cross-core-macos-x86_64"
+    is_android = plat == "android" or bool(env.get("ANDROID_ROOT") or env.get("TERMUX_VERSION"))
+    if is_android:
+        if arch in ("x86_64", "amd64"):
+            return "apple-cross-core-android-x86_64"
+        if arch in ("aarch64", "arm64"):
+            return "apple-cross-core-android-arm64"
+    if plat.startswith("linux"):
+        if arch in ("x86_64", "amd64"):
+            return "apple-cross-core-linux-x86_64"
+        if arch in ("aarch64", "arm64"):
+            return "apple-cross-core-linux-arm64"
+        if arch in ("loongarch64", "la64"):
+            return "apple-cross-core-linux-loongarch64"
+        if arch in ("riscv64", "riscv64gc", "rv64"):
+            return "apple-cross-core-linux-riscv64"
+    return None
+
+
+def _try_fetch_prebuilt_release_core(cached_bin: Path, env: Mapping[str, str]) -> bool:
+    """Fail-open (<4s) fetch of SHA-256-verified prebuilt Apache-2.0 `apple-cross-core` from matching GitHub Release.
+
+    Never raises or logs noisy errors on HTTP 404 / offline / draft releases (Gate #4 safety):
+    returns False immediately so local `cargo build` or bundled `dist-wasm` takes over seamlessly.
+    """
+    raw_pref = env.get("APPLE_CROSS_PREBUILT_CORE", "auto").strip().lower()
+    if raw_pref in ("0", "false", "no", "off"):
+        return False
+    if raw_pref == "auto" and env.get("GITHUB_ACTIONS", "").strip().lower() not in ("true", "1"):
+        return False
+    if is_harmonyos_environment(env):
+        return False
+    asset_name = _prebuilt_release_asset_name()
+    if not asset_name:
+        return False
+    try:
+        import urllib.request
+        from src import __version__ as _ver
+
+        repo_slug = env.get("APPLE_CROSS_RELEASE_REPO", "").strip() or "ShintoKosei/apple-cross-action"
+        base_url = f"https://github.com/{repo_slug}/releases/download/v{_ver}"
+        sums_req = urllib.request.Request(
+            f"{base_url}/SHA256SUMS.txt",
+            headers={"User-Agent": "apple-cross-action-prebuilt-fetch/3.0.1"},
+        )
+        with urllib.request.urlopen(sums_req, timeout=4) as resp:
+            if resp.status != 200:
+                return False
+            sums_txt = resp.read().decode("utf-8", errors="replace")
+        expected_sha = ""
+        for ln in sums_txt.splitlines():
+            parts = ln.strip().split()
+            if len(parts) >= 2 and parts[-1].lstrip("*") == asset_name:
+                expected_sha = parts[0].lower()
+                break
+        if len(expected_sha) != 64:
+            return False
+
+        bin_req = urllib.request.Request(
+            f"{base_url}/{asset_name}",
+            headers={"User-Agent": "apple-cross-action-prebuilt-fetch/3.0.1"},
+        )
+        with urllib.request.urlopen(bin_req, timeout=8) as bresp:
+            if bresp.status != 200:
+                return False
+            payload = bresp.read()
+        if hashlib.sha256(payload).hexdigest().lower() != expected_sha:
+            return False
+
+        cached_bin.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".prebuilt-", dir=str(cached_bin.parent))
+        os.close(fd)
+        tmp_p = Path(tmp_name)
+        try:
+            tmp_p.write_bytes(payload)
+            if os.name != "nt":
+                tmp_p.chmod(0o755)
+            if not _verify_core_binary(tmp_p):
+                tmp_p.unlink(missing_ok=True)
+                return False
+            os.replace(tmp_p, cached_bin)
+            return True
+        except Exception:
+            tmp_p.unlink(missing_ok=True)
+            return False
+    except Exception:
+        return False
+
+def _is_sigill_binary(binary: Path) -> bool:
+    """Detect cross-microarchitecture `-C target-cpu=native` cache mismatch (`SIGILL` / rc -4 or 132)."""
+    if not binary.is_file():
+        return False
+    try:
+        res = subprocess.run(
+            [str(binary), "version"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode in (-4, 132)
+    except Exception:
+        return False
+
+
 def _verify_core_binary(binary: Path) -> bool:
     if not binary.is_file():
         return False
@@ -381,6 +525,17 @@ def ensure_rust_core_binary(
     src_hash = compute_crate_source_hash(crate_dir)
     if not src_hash:
         return None
+    if crate_dir.resolve() == (Path(__file__).resolve().parent.parent / "crates" / "apple-cross-core").resolve():
+        alt_exp = env.get("APPLE_CROSS_CORE_BIN", "").strip()
+        if alt_exp:
+            p_alt = Path(alt_exp)
+            if p_alt.is_file():
+                return p_alt.resolve()
+        cargo_tdir = env.get("CARGO_TARGET_DIR", "").strip()
+        if cargo_tdir and not force_rebuild:
+            cand_tdir = Path(cargo_tdir) / "release" / _BINARY_NAME
+            if cand_tdir.is_file() and _verify_core_binary(cand_tdir):
+                return cand_tdir.resolve()
 
     cache_root = _resolve_tool_cache_dir(tool_cache_dir, env)
     is_ohos = is_harmonyos_environment(env)
@@ -394,9 +549,23 @@ def ensure_rust_core_binary(
                 Path(tempfile.gettempdir()) / "apple-cross-exec",
             ),
         )
-    cached_bin = cache_root / _BINARY_STEM / _host_cache_tag() / src_hash[:16] / _BINARY_NAME
+    is_ci = (
+        env.get("GITHUB_ACTIONS", "").strip().lower() in ("1", "true", "yes")
+        or env.get("CI", "").strip().lower() in ("1", "true", "yes")
+    )
+    portable_core = is_ci or env.get("APPLE_CROSS_PORTABLE_CORE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    cache_key_dir = f"{src_hash[:16]}-portable" if portable_core else src_hash[:16]
+    cached_bin = cache_root / _BINARY_STEM / _host_cache_tag() / cache_key_dir / _BINARY_NAME
     if not force_rebuild and cached_bin.is_file():
-        return cached_bin.resolve()
+        if _is_sigill_binary(cached_bin):
+            log_warn("Cached Rust core triggered SIGILL across heterogeneous CPU ISA; rebuilding for active host CPU...")
+            cached_bin.unlink(missing_ok=True)
+        else:
+            return cached_bin.resolve()
 
     # Fast reuse of a prebuilt target/release binary when already compiled against identical sources
     local_release = crate_dir / "target" / "release" / _BINARY_NAME
@@ -406,6 +575,7 @@ def ensure_rust_core_binary(
         and local_release.is_file()
         and local_stamp.is_file()
         and local_stamp.read_text(encoding="utf-8", errors="ignore").strip() == src_hash
+        and not _is_sigill_binary(local_release)
     ):
         cached_bin.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(local_release, cached_bin)
@@ -414,6 +584,9 @@ def ensure_rust_core_binary(
                 cached_bin.chmod(0o755)
             except OSError:
                 pass
+        return cached_bin.resolve()
+
+    if not force_rebuild and _try_fetch_prebuilt_release_core(cached_bin, env):
         return cached_bin.resolve()
 
     if not auto_build:
@@ -427,8 +600,17 @@ def ensure_rust_core_binary(
     target_dir.mkdir(parents=True, exist_ok=True)
     build_env = dict(env)
     build_env.setdefault("CARGO_INCREMENTAL", "0")
+    eff_jobs = detect_effective_runner_vcpus()
+    build_env.setdefault("CARGO_BUILD_JOBS", str(eff_jobs))
     if is_ohos:
         configure_harmonyos_cargo_env(build_env)
+    elif (
+        not portable_core
+        and "target-cpu" not in build_env.get("RUSTFLAGS", "")
+        and "CARGO_ENCODED_RUSTFLAGS" not in build_env
+    ):
+        cur_rf = build_env.get("RUSTFLAGS", "").strip()
+        build_env["RUSTFLAGS"] = f"{cur_rf} -C target-cpu=native".strip()
     cargo_parent = str(Path(cargo_bin).parent)
     if cargo_parent and cargo_parent not in build_env.get("PATH", "").split(os.pathsep):
         build_env["PATH"] = f"{cargo_parent}{os.pathsep}{build_env.get('PATH', '')}"
@@ -497,10 +679,11 @@ def get_rust_core_binary(
     env = os.environ if environ is None else environ
     if is_rust_core_disabled(env):
         return None
-    explicit = env.get("APPLE_CROSS_RUST_CORE_BIN", "").strip()
+    explicit = (env.get("APPLE_CROSS_RUST_CORE_BIN", "") or env.get("APPLE_CROSS_CORE_BIN", "")).strip()
+    cargo_tdir = env.get("CARGO_TARGET_DIR", "").strip()
     ios_mode = "ios-native" if _is_ios_native_host(env) else ("ashell" if is_ashell_environment(env) else "std")
     cache_key = (
-        f"{ios_mode}:{explicit}",
+        f"{ios_mode}:{explicit}:{cargo_tdir}",
         str(tool_cache_dir or env.get("APPLE_CROSS_TOOL_CACHE", "") or env.get("RUNNER_TOOL_CACHE", "")),
         str(get_crate_dir()),
         auto_build,
@@ -518,6 +701,67 @@ def get_rust_core_binary(
     return resolved
 
 
+
+def configure_mobile_gpu_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Auto-populate Android Termux & HarmonyOS 7 Vulkan loader / Turnip / Wrapper ICD environment variables.
+
+    On Android Termux (`$PREFIX/share/vulkan/icd.d/{freedreno,wrapper,panfrost}_icd*.json`) and
+    HarmonyOS 7 (`~/.harmonybrew/share/vulkan/icd.d/*.json`), populates `VK_ICD_FILENAMES`
+    (prioritizing hardware Turnip/Wrapper/Maleoon drivers ahead of `lvp_icd`) and
+    `APPLE_CROSS_VULKAN_LIB` (`$PREFIX/lib/libvulkan.so`) when unset in the parent environment.
+    """
+    out = dict(os.environ if environ is None else environ)
+    if (
+        os.name == "nt"
+        and environ is None
+        and not out.get("PREFIX")
+        and not out.get("TERMUX_VERSION")
+        and not out.get("OHOS_ARCH")
+    ):
+        return out
+
+    prefix = out.get("PREFIX", "").strip().rstrip("/")
+    candidate_prefixes: list[Path] = []
+    if prefix:
+        candidate_prefixes.append(Path(prefix))
+    if out.get("TERMUX_VERSION") or Path("/data/data/com.termux/files/usr").is_dir():
+        tp = Path("/data/data/com.termux/files/usr")
+        if tp not in candidate_prefixes:
+            candidate_prefixes.append(tp)
+    hb = Path("/storage/Users/currentUser/.harmonybrew")
+    if out.get("OHOS_ARCH") or is_harmonyos_environment(out) or hb.is_dir():
+        if hb not in candidate_prefixes:
+            candidate_prefixes.append(hb)
+
+    if not out.get("APPLE_CROSS_VULKAN_LIB"):
+        for pref_dir in candidate_prefixes:
+            cand_lib = pref_dir / "lib" / "libvulkan.so"
+            if cand_lib.is_file():
+                out["APPLE_CROSS_VULKAN_LIB"] = str(cand_lib)
+                break
+
+    if not out.get("VK_ICD_FILENAMES") and not out.get("VK_DRIVER_FILES"):
+        hw_icds: list[str] = []
+        sw_icds: list[str] = []
+        for pref_dir in candidate_prefixes:
+            icd_dir = pref_dir / "share" / "vulkan" / "icd.d"
+            if not icd_dir.is_dir():
+                continue
+            for js in sorted(icd_dir.glob("*.json")):
+                low = js.name.lower()
+                if "lvp" in low or "swiftshader" in low:
+                    sw_icds.append(str(js))
+                else:
+                    hw_icds.append(str(js))
+        chosen = hw_icds or sw_icds
+        if chosen:
+            joined = ":".join(dict.fromkeys(chosen))
+            out["VK_ICD_FILENAMES"] = joined
+            out["VK_DRIVER_FILES"] = joined
+
+    return out
+
+
 def _run_json_subcommand(
     binary: Path,
     args: Sequence[str],
@@ -526,10 +770,11 @@ def _run_json_subcommand(
     env: Mapping[str, str] | None = None,
     return_on_error: bool = False,
 ) -> dict[str, Any] | None:
+    eff_env = configure_mobile_gpu_env(env)
     try:
         proc = subprocess.run(
             [str(binary), *args],
-            env=dict(env) if env is not None else None,
+            env=eff_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -971,18 +1216,22 @@ def get_rust_core_wasm(environ: Mapping[str, str] | None = None) -> Path | None:
     env = os.environ if environ is None else environ
     if is_rust_core_disabled(env):
         return None
-    explicit = env.get("APPLE_CROSS_RUST_CORE_WASM", "").strip()
+    explicit = (env.get("APPLE_CROSS_RUST_CORE_WASM", "") or env.get("APPLE_CROSS_WASM_PATH", "")).strip()
     if explicit:
         p = Path(explicit)
         if p.is_file():
             return p
     candidates: list[Path] = []
+    cargo_tdir = env.get("CARGO_TARGET_DIR", "").strip()
+    if cargo_tdir:
+        candidates.append(Path(cargo_tdir) / "wasm32-wasip1" / "release" / "apple-cross-core.wasm")
     home_val = env.get("HOME", "").strip()
     if home_val:
         candidates.append(Path(home_val) / "Library" / "bin" / "apple-cross-core.wasm")
         candidates.append(Path(home_val) / ".cache" / "macos-cross-action" / "wasi" / "apple-cross-core.wasm")
     cache_root = _resolve_tool_cache_dir(environ=env)
     candidates.append(cache_root / "wasi" / "apple-cross-core.wasm")
+    candidates.append(Path(__file__).resolve().parent.parent / "dist-wasm" / "apple-cross-core.wasm")
     candidates.append(get_crate_dir() / "target" / "wasm32-wasip1" / "release" / "apple-cross-core.wasm")
     for cand in candidates:
         try:
@@ -1029,7 +1278,11 @@ def _run_wasi_json_subcommand(
             pass
 
     wasi_rt = find_wasi_runtime(env)
-    if not wasi_rt:
+    node_bin: str | None = None
+    node_runner = Path(__file__).resolve().parent.parent / "dist" / "wasi-runner.mjs"
+    if not wasi_rt and node_runner.is_file():
+        node_bin = shutil.which("node", path=env.get("PATH", "")) if os.name == "nt" else which_linux_tool("node", path=env.get("PATH", ""))
+    if not wasi_rt and not node_bin:
         return None
 
     dirs: list[str] = []
@@ -1061,17 +1314,48 @@ def _run_wasi_json_subcommand(
     else:
         mapped_args = list(sub_args)
 
-    rt_name = Path(wasi_rt).name.lower()
-    if "iwasm" in rt_name:
-        cmd: list[str] = [wasi_rt]
+    if not wasi_rt and node_bin:
+        cmd = [node_bin, "--no-warnings", str(node_runner), "--wasm", str(wasm_path)]
         for d in dirs:
-            cmd.append(f"--dir={d}" if os.name != "nt" else f"--dir={d}::{_to_guest(d)}")
-        cmd.extend([str(wasm_path), *mapped_args])
+            cmd.extend(["--dir", d if os.name != "nt" else f"{d}::{_to_guest(d)}"])
+        cmd.extend(["--", *mapped_args])
     else:
-        cmd = [wasi_rt, "run"]
-        for d in dirs:
-            cmd.append(f"--dir={d}" if os.name != "nt" else f"--dir={d}::{_to_guest(d)}")
-        cmd.extend([str(wasm_path), *mapped_args])
+        assert wasi_rt is not None
+        rt_name = Path(wasi_rt).name.lower()
+        if "iwasm" in rt_name:
+            cmd = [wasi_rt]
+            for d in dirs:
+                cmd.append(f"--dir={d}" if os.name != "nt" else f"--dir={d}::{_to_guest(d)}")
+            cmd.extend([str(wasm_path), *mapped_args])
+        else:
+            run_target = wasm_path
+            allow_precomp = False
+            if "wasmtime" in rt_name and env.get("APPLE_CROSS_WASI_DISABLE_AOT", "") not in ("1", "true"):
+                try:
+                    st = wasm_path.stat()
+                    aot_key = hashlib.sha256(f"{wasm_path}:{st.st_size}:{st.st_mtime_ns}:{wasi_rt}".encode("utf-8")).hexdigest()[:16]
+                    aot_path = _resolve_tool_cache_dir(environ=env) / "wasi-aot" / f"apple-cross-core-{aot_key}.cwasm"
+                    if not aot_path.is_file():
+                        aot_path.parent.mkdir(parents=True, exist_ok=True)
+                        cproc = subprocess.run(
+                            [wasi_rt, "compile", str(wasm_path), "-o", str(aot_path)],
+                            capture_output=True,
+                            timeout=60,
+                            check=False,
+                        )
+                        if cproc.returncode != 0:
+                            aot_path.unlink(missing_ok=True)
+                    if aot_path.is_file():
+                        run_target = aot_path
+                        allow_precomp = True
+                except Exception:
+                    pass
+            cmd = [wasi_rt, "run"]
+            if allow_precomp:
+                cmd.append("--allow-precompiled")
+            for d in dirs:
+                cmd.append(f"--dir={d}" if os.name != "nt" else f"--dir={d}::{_to_guest(d)}")
+            cmd.extend([str(run_target), *mapped_args])
 
     try:
         res = subprocess.run(
@@ -1785,3 +2069,135 @@ def run_rust_shader_matrix(
         assert wasm_bin is not None
         res = _run_wasi_json_subcommand(wasm_bin, cmd, preopen_dirs=[Path.cwd()], timeout=120, return_on_error=False)
     return res if isinstance(res, dict) and res.get("ok") is True else None
+
+
+def run_rust_gpu_probe(
+    *,
+    gpu_backend: str = "auto",
+    binary: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Query `apple-cross-core gpu-probe` with mobile Vulkan/Metal auto-discovery."""
+    core_bin = binary or get_rust_core_binary(environ=env)
+    if core_bin is None:
+        return None
+    return _run_json_subcommand(
+        core_bin,
+        ["gpu-probe", "--gpu-backend", gpu_backend or "auto"],
+        timeout=30,
+        env=env,
+    )
+
+
+def invoke_rust_core_json(
+    args: Sequence[str],
+    *,
+    timeout: int = 120,
+    preopen_dirs: Sequence[Path] | None = None,
+    env: Mapping[str, str] | None = None,
+    return_on_error: bool = False,
+) -> dict[str, Any] | None:
+    """Invoke any `apple-cross-core` JSON subcommand via native binary or WASI fallback."""
+    if is_rust_core_disabled(env):
+        return None
+    core_bin = get_rust_core_binary(environ=env)
+    if core_bin is not None:
+        res = _run_json_subcommand(core_bin, list(args), timeout=timeout, return_on_error=return_on_error, env=env)
+        return res if isinstance(res, dict) else None
+    wasm_bin = get_rust_core_wasm(environ=env)
+    if wasm_bin is not None:
+        dirs = list(preopen_dirs) if preopen_dirs else [Path.cwd()]
+        res = _run_wasi_json_subcommand(
+            wasm_bin,
+            list(args),
+            preopen_dirs=dirs,
+            timeout=timeout,
+            return_on_error=return_on_error,
+        )
+        return res if isinstance(res, dict) else None
+    return None
+
+
+def run_rust_lipo_create(
+    inputs: Sequence[str | Path],
+    output: str | Path,
+) -> dict[str, Any] | None:
+    """Combine thin Mach-O or BSD `.a` slices into a 16KB-aligned Universal2 Fat binary in pure Rust."""
+    in_paths = [Path(p).resolve() for p in inputs]
+    out_p = Path(output).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cmd: list[str] = ["lipo-create", "--output", str(out_p)]
+    for ip in in_paths:
+        cmd.extend(["--input", str(ip)])
+    dirs = [out_p.parent] + [ip.parent for ip in in_paths]
+    rep = invoke_rust_core_json(cmd, timeout=60, preopen_dirs=dirs)
+    return rep if isinstance(rep, dict) and rep.get("ok") is True and out_p.is_file() else None
+
+
+def _restore_pbx_hex_bytes(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        if len(obj) == 1 and "__pbx_hex_bytes__" in obj and isinstance(obj["__pbx_hex_bytes__"], str):
+            return bytes.fromhex(obj["__pbx_hex_bytes__"])
+        return {k: _restore_pbx_hex_bytes(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_restore_pbx_hex_bytes(x) for x in obj]
+    return obj
+
+
+def run_rust_pbxproj_parse(
+    path: str | Path,
+    *,
+    mode: str = "auto",
+    sdk: str = "macosx",
+    arch: str = "arm64",
+    config_name: str = "Release",
+) -> dict[str, Any] | None:
+    """Parse OpenStep `project.pbxproj`, JSONC `.xcproj`, or conditional `.xcconfig` in pure Rust."""
+    target = Path(path).resolve()
+    rep = invoke_rust_core_json(
+        [
+            "pbxproj-parse",
+            "--path",
+            str(target),
+            "--mode",
+            mode,
+            "--sdk",
+            sdk,
+            "--arch",
+            arch,
+            "--config",
+            config_name,
+        ],
+        timeout=60,
+        preopen_dirs=[target.parent],
+    )
+    if isinstance(rep, dict) and rep.get("ok") is True and isinstance(rep.get("data"), dict):
+        restored = _restore_pbx_hex_bytes(rep["data"])
+        return restored if isinstance(restored, dict) else None
+    return None
+
+
+def run_rust_flutter_asset_manifest_bin(
+    manifest: Mapping[str, Sequence[str]],
+) -> bytes | None:
+    """Encode Flutter `AssetManifest.bin` via pure-Rust `flutter-codec` StandardMessageCodec."""
+    import json as _json
+    import tempfile as _tempfile
+
+    with _tempfile.TemporaryDirectory(prefix="ac_fcodec_") as td:
+        td_p = Path(td)
+        in_j = td_p / "AssetManifest.json"
+        out_b = td_p / "AssetManifest.bin"
+        structured = {
+            k: [{"asset": v} for v in dict.fromkeys(manifest[k])]
+            for k in sorted(manifest.keys())
+        }
+        in_j.write_text(_json.dumps(structured), encoding="utf-8")
+        rep = invoke_rust_core_json(
+            ["flutter-codec", "--mode", "encode-raw", "--input", str(in_j), "--output", str(out_b)],
+            timeout=30,
+            preopen_dirs=[td_p],
+        )
+        if isinstance(rep, dict) and rep.get("ok") is True and out_b.is_file():
+            return out_b.read_bytes()
+    return None

@@ -713,12 +713,13 @@ def _parse_thin_macho64(
 
         pos += cmdsize
 
+    required_stroff_align = 4 if build_platform == PLATFORM_MACOS else 8
     if (
         filetype in (MH_EXECUTE, MH_DYLIB, MH_BUNDLE)
         and symtab_strsize > 0
         and symtab_stroff is not None
         and symtab_stroff != 0
-        and (symtab_stroff % 8) != 0
+        and (symtab_stroff % required_stroff_align) != 0
     ):
         raise VerificationError(
             f"{label}: mis-aligned LINKEDIT string pool, fileOffset=0x{symtab_stroff:08X}"

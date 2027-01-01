@@ -67,8 +67,14 @@ from src.package_ios import package_ios
 from src.xcframework_resolver import resolve_xcframework_slice
 
 DEFAULT_FLUTTER_STORAGE_BASE = "https://storage.googleapis.com"
-DEFAULT_GEN_SNAPSHOT_REPO = ""
+DEFAULT_GEN_SNAPSHOT_REPO = "ShintoKosei/flutter-ios-gen-snapshot"
+FALLBACK_GEN_SNAPSHOT_REPOS: tuple[str, ...] = (
+    "ShintoKosei/flutter-ios-gen-snapshot",
+    "ShintoKosei/apple-cross-action",
+)
 APPLE_CROSS_DART_REGISTRANT_MARKER = "apple-cross-action F39"
+_CPU_TYPE_X86_64 = 0x01000007
+_CPU_TYPE_ARM64 = 0x0100000C
 _ENGINE_HASH_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 _BUILD_MODE_BUCKETS: dict[str, str] = {
@@ -153,6 +159,30 @@ class FlutterPluginInfo:
     resource_paths: list[Path] = field(default_factory=list)
     rust_crate_name: str = ""
     rust_lib_name: str = ""
+
+
+@dataclass(frozen=True)
+class NativeCodeAssetItem:
+    """Resolved Dart Native Assets (`package:hooks` / `package:code_assets`) item for iOS ARM64 (F53)."""
+
+    asset_id: str
+    package_name: str
+    link_mode_type: str  # "dynamic_loading_bundle" | "static" | "dynamic_loading_system" | "dynamic_loading_process" | "dynamic_loading_executable"
+    source_file: Path | None = None
+    framework_name: str = ""
+    framework_dir: Path | None = None
+    runtime_target: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class NativeAssetsBuildResult:
+    """Aggregated outcome of running `hook/build.dart` (+ optional `hook/link.dart`) across packages (F53)."""
+
+    assets: tuple[NativeCodeAssetItem, ...]
+    embedded_frameworks: tuple[Path, ...]
+    force_load_archives: tuple[Path, ...]
+    native_assets_yaml: Path | None
+    manifest_json: dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
@@ -1151,6 +1181,7 @@ def build_frontend_server_command(
     build_mode: str = "release",
     dart_defines: Sequence[str] = (),
     dart_plugin_registrant: Path | None = None,
+    native_assets_yaml: Path | None = None,
 ) -> list[str]:
     """Construct the host `frontend_server.dart.snapshot` compilation command."""
     mode = (build_mode or "release").strip().lower()
@@ -1196,6 +1227,9 @@ def build_frontend_server_command(
             ]
         )
 
+    if native_assets_yaml is not None and native_assets_yaml.is_file():
+        cmd.extend(["--native-assets", native_assets_yaml.resolve().as_uri()])
+
     cmd.extend(["--output-dill", str(output_dill), str(entry_dart)])
     return cmd
 
@@ -1211,6 +1245,7 @@ def compile_kernel_dill(
     dart_plugin_registrant: Path | None = None,
     auto_dart_plugin_registrant: bool = True,
     registrant_output_dir: Path | None = None,
+    native_assets_yaml: Path | None = None,
 ) -> Path:
     """Compile Dart sources into `app.dill` using host Flutter `frontend_server`."""
     output_dill.parent.mkdir(parents=True, exist_ok=True)
@@ -1234,6 +1269,7 @@ def compile_kernel_dill(
         build_mode=build_mode,
         dart_defines=dart_defines,
         dart_plugin_registrant=effective_registrant,
+        native_assets_yaml=native_assets_yaml,
     )
     log_info(f"Compiling Dart kernel ({build_mode}): {effective_entry.name} -> {output_dill.name}")
     run_cmd(cmd, cwd=project_dir)
@@ -1621,6 +1657,7 @@ def build_flutter_assets(
     tools: FlutterHostTools,
     tree_shake_icons: bool = True,
     used_codepoints: Sequence[int] = (),
+    native_assets_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble `flutter_assets` with Material/package fonts, AssetManifest.json/.bin, and `impellerc`."""
     output_assets_dir.mkdir(parents=True, exist_ok=True)
@@ -1781,6 +1818,15 @@ def build_flutter_assets(
                 shutil.copy2(src_shader, dst_shader)
             _register_asset_entry(asset_manifest, rel_shader)
 
+    native_manifest_written = False
+    if native_assets_manifest and native_assets_manifest.get("native-assets"):
+        na_json_path = output_assets_dir / "NativeAssetsManifest.json"
+        na_json_path.write_bytes(
+            (json.dumps(dict(native_assets_manifest), indent=2, sort_keys=True) + "\n").encode("utf-8")
+        )
+        _register_asset_entry(asset_manifest, "NativeAssetsManifest.json")
+        native_manifest_written = True
+
     (output_assets_dir / "AssetManifest.json").write_bytes(
         (json.dumps(asset_manifest, sort_keys=True) + "\n").encode("utf-8")
     )
@@ -1798,6 +1844,7 @@ def build_flutter_assets(
         "material_icons_bundled": material_icons_bundled,
         "package_assets_bundled": package_assets_bundled,
         "asset_manifest_bin": str(asset_manifest_bin_path),
+        "native_assets_manifest_written": native_manifest_written,
     }
 
 
@@ -1832,11 +1879,120 @@ def _parse_sha256sums_text(text: str) -> dict[str, str]:
     return mapping
 
 
-def _host_gen_snapshot_asset_name() -> str:
+def _host_gen_snapshot_asset_name(build_mode: str = "release") -> str:
     host = detect_host_environment()
+    mode = (build_mode or "release").strip().lower()
     if host.is_windows:
+        if mode == "profile":
+            return f"gen_snapshot-profile-windows-{host.arch}.exe"
         return f"gen_snapshot-windows-{host.arch}.exe"
+    if mode == "profile":
+        return f"gen_snapshot-profile-linux-{host.arch}"
     return f"gen_snapshot-linux-{host.arch}"
+
+
+def _host_gen_snapshot_asset_candidates(build_mode: str = "release") -> tuple[str, ...]:
+    host = detect_host_environment()
+    mode = (build_mode or "release").strip().lower()
+    if host.is_windows:
+        if mode == "profile":
+            return (
+                f"gen_snapshot-profile-windows-{host.arch}.exe",
+                f"gen_snapshot-windows-{host.arch}.exe",
+            )
+        return (
+            f"gen_snapshot-windows-{host.arch}.exe",
+            f"gen_snapshot-release-windows-{host.arch}.exe",
+        )
+    if mode == "profile":
+        return (
+            f"gen_snapshot-profile-linux-{host.arch}",
+            f"gen_snapshot-linux-{host.arch}",
+        )
+    return (
+        f"gen_snapshot-linux-{host.arch}",
+        f"gen_snapshot-release-linux-{host.arch}",
+    )
+
+
+def extract_macho_host_slice(
+    binary_path: Path,
+    target_cputype: int,
+    out_dir: Path,
+) -> Path | None:
+    """Extract a thin 64-bit Mach-O slice matching `target_cputype` from a fat Universal2 Mach-O (F52).
+
+    Returns `binary_path` unchanged if it is already a matching thin 64-bit Mach-O or a non-Mach-O
+    test stub, `out_dir/<name>.<arch>` if thinned from a `0xcafebabe`/`0xcafebabf` fat binary, or
+    `None` if the binary is a Mach-O that lacks `target_cputype`.
+    """
+    if not binary_path.is_file():
+        return None
+    try:
+        raw = binary_path.read_bytes()
+    except OSError:
+        return None
+    if len(raw) < 16:
+        return binary_path
+
+    magic = raw[:4]
+    # Thin 64-bit little-endian Mach-O (MH_MAGIC_64 = 0xfeedfacf -> bytes cf fa ed fe)
+    if magic == b"\xcf\xfa\xed\xfe":
+        cputype = struct.unpack_from("<I", raw, 4)[0]
+        return binary_path if cputype == target_cputype else None
+
+    arch_tag = "arm64" if target_cputype == _CPU_TYPE_ARM64 else "x86_64"
+    # Fat 32-bit big-endian header (FAT_MAGIC = 0xcafebabe)
+    if magic == b"\xca\xfe\xba\xbe":
+        nfat = struct.unpack_from(">I", raw, 4)[0]
+        pos = 8
+        for _ in range(min(nfat, 16)):
+            if pos + 20 > len(raw):
+                break
+            cputype, _sub, offset, size, _align = struct.unpack_from(">IIIII", raw, pos)
+            pos += 20
+            if cputype == target_cputype and 0 < size and offset + size <= len(raw):
+                out_dir.mkdir(parents=True, exist_ok=True)
+                thinned = out_dir / f"{binary_path.name}.{arch_tag}"
+                thinned.write_bytes(raw[offset : offset + size])
+                ensure_executable([thinned])
+                return thinned
+        return None
+
+    # Fat 64-bit big-endian header (FAT_MAGIC_64 = 0xcafebabf)
+    if magic == b"\xca\xfe\xba\xbf":
+        nfat = struct.unpack_from(">I", raw, 4)[0]
+        pos = 8
+        for _ in range(min(nfat, 16)):
+            if pos + 32 > len(raw):
+                break
+            cputype, _sub, offset, size, _align, _res = struct.unpack_from(">IIQQII", raw, pos)
+            pos += 32
+            if cputype == target_cputype and 0 < size and offset + size <= len(raw):
+                out_dir.mkdir(parents=True, exist_ok=True)
+                thinned = out_dir / f"{binary_path.name}.{arch_tag}"
+                thinned.write_bytes(raw[offset : offset + size])
+                ensure_executable([thinned])
+                return thinned
+        return None
+
+    # Non-Mach-O file (e.g. unit-test stub script/bytes)
+    return binary_path
+
+
+def _locate_cached_darwin_gen_snapshot(flutter_engine_cache_dir: Path | None) -> Path | None:
+    if flutter_engine_cache_dir is None or not flutter_engine_cache_dir.is_dir():
+        return None
+    for cand_name in (
+        "gen_snapshot_arm64",
+        "arm64/gen_snapshot_arm64",
+        "gen_snapshot",
+        "gen_snapshot_x64",
+    ):
+        cand = flutter_engine_cache_dir / cand_name
+        if cand.is_file():
+            return cand
+    return None
 
 
 def resolve_ios_gen_snapshot(
@@ -1845,22 +2001,31 @@ def resolve_ios_gen_snapshot(
     explicit_path: str = "",
     gen_snapshot_url: str = "",
     gen_snapshot_sha256: str = "",
-    companion_repo: str = DEFAULT_GEN_SNAPSHOT_REPO,
+    companion_repo: str | None = None,
     tool_cache_dir: str | Path | None = None,
     flutter_engine_cache_dir: Path | None = None,
     ikernel_path: str = "",
+    build_mode: str = "release",
+    auto_build_gen_snapshot: str | bool = "auto",
+    flutter_sdk: Path | None = None,
 ) -> GenSnapshotRunner:
-    """Resolve host-runnable iOS ARM64 Dart AOT `gen_snapshot` via 3-tier priority chain.
+    """Resolve host-runnable iOS ARM64 Dart AOT `gen_snapshot` out-of-the-box (F52).
 
-    1. Explicit `--ios-gen-snapshot` / `--gen-snapshot-bin` / `FLUTTER_IOS_GEN_SNAPSHOT`
-       pointing to a local or upstream Flutter Engine matching `gen_snapshot_arm64`.
-    2. Optional dual-SHA256 verified fetch from an explicit `gen_snapshot_url` or
-       user-configured `gen_snapshot_repo` pinned by `<engine_hash>` (skipped when
-       both are empty).
-    3. ARM64 `ikernel` running official Apple Darwin `gen_snapshot_arm64` (otherwise
-       use `build-mode: "debug"` JIT `kernel_blob.bin` mode).
+    Priority chain:
+      1. Explicit `--ios-gen-snapshot` / `FLUTTER_IOS_GEN_SNAPSHOT` (or native macOS Darwin
+         `gen_snapshot_arm64` from `ios-release/artifacts.zip`).
+      2. Dual-SHA256 verified prebuilt Linux/Windows `gen_snapshot` from `gen_snapshot_url`
+         or companion repo (`DEFAULT_GEN_SNAPSHOT_REPO` + `FALLBACK_GEN_SNAPSHOT_REPOS`;
+         pass `companion_repo=""` or `"none"` to skip HTTP).
+      3. ARM64 Linux `ikernel` (auto-staged via `setup_tools.install_ikernel_arm64` when
+         available) executing official Darwin `gen_snapshot_arm64` with automatic Universal2
+         fat Mach-O slice thinning.
+      4. On-demand Dart SDK `runtime/bin:gen_snapshot` (`DART_TARGET_OS_MACOS_IOS`, `SIMARM64`)
+         source build when `auto_build_gen_snapshot` is enabled.
     """
     eng = engine_version.strip().lower()
+    mode = (build_mode or "release").strip().lower()
+    tc = _resolve_tool_cache_dir(tool_cache_dir)
 
     # Tier 1: Explicit host gen_snapshot binary
     cand_explicit = explicit_path.strip() or os.environ.get("FLUTTER_IOS_GEN_SNAPSHOT", "").strip()
@@ -1876,69 +2041,76 @@ def resolve_ios_gen_snapshot(
             engine_version=eng,
         )
 
-    # Tier 2: Optional dual-SHA256 verified remote fetch (skipped when both url and repo are empty)
-    companion_error: str = ""
-    repo_slug = companion_repo.strip() or DEFAULT_GEN_SNAPSHOT_REPO
+    darwin_snap = _locate_cached_darwin_gen_snapshot(flutter_engine_cache_dir)
+
+    # Tier 1b: Native macOS runner executes official Darwin gen_snapshot_arm64 directly (0 B download)
+    if sys.platform == "darwin" and darwin_snap is not None:
+        ensure_executable([darwin_snap])
+        return GenSnapshotRunner(
+            strategy="darwin-native",
+            command_prefix=(str(darwin_snap.resolve()),),
+            binary_path=darwin_snap.resolve(),
+            engine_version=eng,
+        )
+
+    # Tier 2: Dual-SHA256 verified remote fetch (default companion repo chain; skipped when repo == "" or "none")
+    companion_errors: list[str] = []
     explicit_url = gen_snapshot_url.strip()
-    if explicit_url or repo_slug:
-        tc = _resolve_tool_cache_dir(tool_cache_dir)
-        asset_name = _host_gen_snapshot_asset_name()
-        snap_cache_dir = tc / "dart-ios-gen-snapshot" / eng
+    env_repo = os.environ.get("APPLE_CROSS_GEN_SNAPSHOT_REPO", "").strip()
+    if companion_repo is None:
+        eff_repo_input = env_repo or DEFAULT_GEN_SNAPSHOT_REPO
+    else:
+        eff_repo_input = companion_repo.strip()
+
+    if eff_repo_input.lower() in ("none", "off", "disabled", "false"):
+        repo_candidates: list[str] = []
+    elif not eff_repo_input:
+        repo_candidates = []
+    elif eff_repo_input == DEFAULT_GEN_SNAPSHOT_REPO and not env_repo:
+        repo_candidates = list(dict.fromkeys((DEFAULT_GEN_SNAPSHOT_REPO, *FALLBACK_GEN_SNAPSHOT_REPOS)))
+    else:
+        repo_candidates = [eff_repo_input]
+
+    asset_candidates = _host_gen_snapshot_asset_candidates(mode)
+    snap_cache_dir = tc / "flutter-ios-gen-snapshot" / eng
+
+    # Check local tool-cache first
+    if explicit_url or repo_candidates:
+        for asset_cand in asset_candidates:
+            cached_bin = snap_cache_dir / asset_cand
+            cached_sha_file = snap_cache_dir / f"{asset_cand}.sha256"
+            if cached_bin.is_file() and cached_sha_file.is_file():
+                saved_sha = cached_sha_file.read_text(encoding="utf-8").strip().lower()
+                if len(saved_sha) == 64:
+                    if gen_snapshot_sha256.strip() and not hmac.compare_digest(
+                        saved_sha, gen_snapshot_sha256.strip().lower()
+                    ):
+                        log_warn("Cached gen_snapshot SHA-256 differs from pinned digest; re-fetching.")
+                    else:
+                        verify_sha256(cached_bin, saved_sha)
+                        ensure_executable([cached_bin])
+                        return GenSnapshotRunner(
+                            strategy="companion-dual-sha256",
+                            command_prefix=(str(cached_bin),),
+                            binary_path=cached_bin,
+                            engine_version=eng,
+                        )
+
+    if explicit_url:
+        asset_name = asset_candidates[0]
         cached_bin = snap_cache_dir / asset_name
         cached_sha_file = snap_cache_dir / f"{asset_name}.sha256"
-
-        if cached_bin.is_file() and cached_sha_file.is_file():
-            saved_sha = cached_sha_file.read_text(encoding="utf-8").strip().lower()
-            if len(saved_sha) == 64:
-                if gen_snapshot_sha256.strip() and not hmac.compare_digest(
-                    saved_sha, gen_snapshot_sha256.strip().lower()
-                ):
-                    log_warn("Cached gen_snapshot SHA-256 differs from pinned digest; re-fetching.")
-                else:
-                    verify_sha256(cached_bin, saved_sha)
-                    ensure_executable([cached_bin])
-                    return GenSnapshotRunner(
-                        strategy="companion-dual-sha256",
-                        command_prefix=(str(cached_bin),),
-                        binary_path=cached_bin,
-                        engine_version=eng,
-                    )
-
-        sums_url = f"https://github.com/{repo_slug}/releases/download/engine-{eng}/SHA256SUMS.txt" if repo_slug else ""
-        asset_url = (
-            explicit_url
-            or f"https://github.com/{repo_slug}/releases/download/engine-{eng}/{asset_name}"
-        )
         try:
-            validate_https_url(asset_url, "gen-snapshot-url")
-            snap_cache_dir.mkdir(parents=True, exist_ok=True)
-            manifest_sha = ""
-            if not explicit_url:
-                validate_https_url(sums_url, "gen-snapshot-sums-url")
-                with http_request_with_retry(sums_url, timeout=30.0, max_retries=2) as resp:
-                    sums_text = resp.read().decode("utf-8", errors="replace")
-                sums_map = _parse_sha256sums_text(sums_text)
-                manifest_sha = sums_map.get(asset_name, "")
-                if not manifest_sha:
-                    raise FlutterIosBuildError(
-                        f"Asset {asset_name!r} missing in {sums_url}"
-                    )
-
+            validate_https_url(explicit_url, "gen-snapshot-url")
             pinned_sha = gen_snapshot_sha256.strip().lower()
-            if pinned_sha and manifest_sha and not hmac.compare_digest(pinned_sha, manifest_sha):
+            if not pinned_sha:
                 raise FlutterIosBuildError(
-                    f"Dual-SHA256 conflict for {asset_name}: pinned {pinned_sha} != manifest {manifest_sha}"
+                    "Dual-SHA256 verification for --gen-snapshot-url requires --gen-snapshot-sha256."
                 )
-            effective_sha = pinned_sha or manifest_sha
-            if not effective_sha:
-                raise FlutterIosBuildError(
-                    "Dual-SHA256 verification requires a SHA-256 digest from SHA256SUMS.txt or --gen-snapshot-sha256."
-                )
-
-            download_file(asset_url, cached_bin, expected_sha256=effective_sha)
-            # Second independent verification pass against persisted digest
+            snap_cache_dir.mkdir(parents=True, exist_ok=True)
+            download_file(explicit_url, cached_bin, expected_sha256=pinned_sha)
             actual_sha = hashlib.sha256(cached_bin.read_bytes()).hexdigest().lower()
-            if not hmac.compare_digest(actual_sha, effective_sha):
+            if not hmac.compare_digest(actual_sha, pinned_sha):
                 cached_bin.unlink(missing_ok=True)
                 raise FlutterIosBuildError(f"Secondary SHA-256 check failed for {cached_bin}")
             cached_sha_file.write_text(actual_sha + "\n", encoding="utf-8")
@@ -1949,38 +2121,136 @@ def resolve_ios_gen_snapshot(
                 binary_path=cached_bin,
                 engine_version=eng,
             )
+        except FlutterIosBuildError:
+            if gen_snapshot_sha256.strip():
+                raise
         except Exception as exc:
-            companion_error = str(exc)
-            log_warn(f"Remote gen_snapshot fetch unavailable ({companion_error}); checking ARM64 ikernel fallback.")
+            companion_errors.append(str(exc))
+    else:
+        for repo_slug in repo_candidates:
+            sums_url = f"https://github.com/{repo_slug}/releases/download/engine-{eng}/SHA256SUMS.txt"
+            try:
+                validate_https_url(sums_url, "gen-snapshot-sums-url")
+                with http_request_with_retry(sums_url, timeout=20.0, max_retries=2) as resp:
+                    sums_text = resp.read().decode("utf-8", errors="replace")
+                sums_map = _parse_sha256sums_text(sums_text)
+                chosen_asset = next((a for a in asset_candidates if a in sums_map), "")
+                if not chosen_asset:
+                    raise FlutterIosBuildError(
+                        f"None of {asset_candidates!r} found in {sums_url}"
+                    )
+                manifest_sha = sums_map[chosen_asset]
+                pinned_sha = gen_snapshot_sha256.strip().lower()
+                if pinned_sha and not hmac.compare_digest(pinned_sha, manifest_sha):
+                    raise FlutterIosBuildError(
+                        f"Dual-SHA256 conflict for {chosen_asset}: pinned {pinned_sha} != manifest {manifest_sha}"
+                    )
+                effective_sha = pinned_sha or manifest_sha
+                asset_url = f"https://github.com/{repo_slug}/releases/download/engine-{eng}/{chosen_asset}"
+                validate_https_url(asset_url, "gen-snapshot-url")
+                snap_cache_dir.mkdir(parents=True, exist_ok=True)
+                cached_bin = snap_cache_dir / chosen_asset
+                cached_sha_file = snap_cache_dir / f"{chosen_asset}.sha256"
+                download_file(asset_url, cached_bin, expected_sha256=effective_sha)
+                actual_sha = hashlib.sha256(cached_bin.read_bytes()).hexdigest().lower()
+                if not hmac.compare_digest(actual_sha, effective_sha):
+                    cached_bin.unlink(missing_ok=True)
+                    raise FlutterIosBuildError(f"Secondary SHA-256 check failed for {cached_bin}")
+                cached_sha_file.write_text(actual_sha + "\n", encoding="utf-8")
+                ensure_executable([cached_bin])
+                return GenSnapshotRunner(
+                    strategy="companion-dual-sha256",
+                    command_prefix=(str(cached_bin),),
+                    binary_path=cached_bin,
+                    engine_version=eng,
+                )
+            except FlutterIosBuildError as exc:
+                if "Dual-SHA256 conflict" in str(exc):
+                    raise
+                companion_errors.append(f"{repo_slug}: {exc}")
+            except Exception as exc:
+                companion_errors.append(f"{repo_slug}: {exc}")
 
-    # Tier 3: ARM64 ikernel executing official Apple Darwin gen_snapshot_arm64
+    if companion_errors:
+        log_warn(
+            f"Remote gen_snapshot fetch unavailable ({'; '.join(companion_errors)}); checking local Mach-O runner / source builder."
+        )
+
+    # Tier 3a: ARM64 Linux ikernel executing official Apple Darwin gen_snapshot_arm64 (with fat-slice auto-thinning)
+    host_arch = get_host_arch()
     ikernel_bin = (
         ikernel_path.strip()
         or os.environ.get("IKERNEL_PATH", "").strip()
         or shutil.which("ikernel")
         or ""
     )
-    darwin_snap: Path | None = None
-    if flutter_engine_cache_dir is not None:
-        for cand_name in ("gen_snapshot_arm64", "arm64/gen_snapshot_arm64"):
-            cand = flutter_engine_cache_dir / cand_name
-            if cand.is_file():
-                darwin_snap = cand
-                break
-    if ikernel_bin and Path(ikernel_bin).is_file() and darwin_snap is not None and get_host_arch() == "aarch64":
-        ensure_executable([Path(ikernel_bin), darwin_snap])
-        return GenSnapshotRunner(
-            strategy="ikernel",
-            command_prefix=(str(Path(ikernel_bin).resolve()), str(darwin_snap.resolve())),
-            binary_path=darwin_snap.resolve(),
-            engine_version=eng,
-        )
+    if not ikernel_bin and host_arch == "aarch64" and darwin_snap is not None:
+        try:
+            from src.setup_tools import install_ikernel_arm64
 
-    tier2_hint = f" (remote fetch failed: {companion_error})" if companion_error else ""
+            staged_ik = install_ikernel_arm64(tool_cache_dir=tc, write_github_files=False)
+            if staged_ik is not None and staged_ik.is_file():
+                ikernel_bin = str(staged_ik)
+        except Exception:
+            pass
+
+    if ikernel_bin and Path(ikernel_bin).is_file() and darwin_snap is not None and host_arch == "aarch64":
+        thinned_arm = extract_macho_host_slice(
+            darwin_snap, _CPU_TYPE_ARM64, snap_cache_dir / "thinned-darwin"
+        )
+        if thinned_arm is not None and thinned_arm.is_file():
+            ensure_executable([Path(ikernel_bin), thinned_arm])
+            return GenSnapshotRunner(
+                strategy="ikernel",
+                command_prefix=(str(Path(ikernel_bin).resolve()), str(thinned_arm.resolve())),
+                binary_path=thinned_arm.resolve(),
+                engine_version=eng,
+            )
+
+    # Tier 4: Optional on-demand Linux Dart SDK gen_snapshot source build
+    auto_mode = (
+        "true"
+        if auto_build_gen_snapshot is True
+        else ("false" if auto_build_gen_snapshot is False else str(auto_build_gen_snapshot or "auto").strip().lower())
+    )
+    env_auto = os.environ.get("APPLE_CROSS_AUTO_BUILD_GEN_SNAPSHOT", "").strip().lower()
+    should_build_src = auto_mode in ("1", "true", "yes", "always") or (
+        auto_mode == "auto" and env_auto in ("1", "true", "yes")
+    )
+    if should_build_src:
+        try:
+            from src.build_ios_gen_snapshot import build_ios_gen_snapshot_from_dart_sdk
+
+            built_map = build_ios_gen_snapshot_from_dart_sdk(
+                engine_version=eng,
+                modes=(mode,),
+                output_dir=snap_cache_dir,
+                flutter_sdk=flutter_sdk,
+                host_arch=host_arch,
+            )
+            chosen_built = next(
+                (built_map[a] for a in asset_candidates if a in built_map and built_map[a].is_file()),
+                None,
+            )
+            if chosen_built is not None:
+                sha_hex = hashlib.sha256(chosen_built.read_bytes()).hexdigest().lower()
+                (snap_cache_dir / f"{chosen_built.name}.sha256").write_text(sha_hex + "\n", encoding="utf-8")
+                ensure_executable([chosen_built])
+                return GenSnapshotRunner(
+                    strategy="source-dart-sdk",
+                    command_prefix=(str(chosen_built.resolve()),),
+                    binary_path=chosen_built.resolve(),
+                    engine_version=eng,
+                )
+        except Exception as exc:
+            companion_errors.append(f"source-build: {exc}")
+
+    tier2_hint = f" (remote fetch failed: {'; '.join(companion_errors)})" if companion_errors else ""
     raise FlutterIosBuildError(
         f"Unable to resolve iOS ARM64 gen_snapshot for engine {eng}{tier2_hint}. "
-        f"Pass a matching local or upstream Flutter Engine gen_snapshot_arm64 via --ios-gen-snapshot / --gen-snapshot-bin, "
-        f"configure --gen-snapshot-url / --gen-snapshot-repo, or use --build-mode debug (JIT kernel_blob.bin)."
+        f"Run `.github/workflows/sync-flutter-gen-snapshot.yml` (or `python3 -m src.build_ios_gen_snapshot --engine-version {eng}`), "
+        f"set auto-build-gen-snapshot: 'true', pass --ios-gen-snapshot, run on ubuntu-24.04-arm with ikernel, "
+        f"or use --build-mode debug (JIT kernel_blob.bin)."
     )
 
 
@@ -2026,12 +2296,47 @@ def _is_wrapped_ios_clang(bin_path: str) -> bool:
     return stem.startswith("ios-arm64-clang")
 
 
+def _parse_ios_version_tuple(ver: str) -> tuple[int, int]:
+    parts = [p for p in re.split(r"[^0-9]+", (ver or "").strip()) if p]
+    if not parts:
+        return (16, 0)
+    major = int(parts[0])
+    minor = int(parts[1]) if len(parts) > 1 else 0
+    return (major, minor)
+
+
+_CACHED_BARE_CLANG_RES_DIRS: dict[str, str] = {}
+
+
 def _ios_clang_base_flags(clang_bin: str, *, ios_sdk: Path | None, min_ios_version: str) -> list[str]:
     if _is_wrapped_ios_clang(clang_bin):
+        if _parse_ios_version_tuple(min_ios_version) > (16, 0):
+            return [f"-miphoneos-version-min={min_ios_version}"]
         return []
     flags = ["-target", f"arm64-apple-ios{min_ios_version}"]
     if ios_sdk is not None and ios_sdk.is_dir():
         flags.extend(["-isysroot", str(ios_sdk)])
+    if sys.platform != "darwin":
+        lld = find_llvm_tool("ld64.lld")
+        if lld:
+            flags.append("-fuse-ld=lld")
+        if ios_sdk is not None and ios_sdk.is_dir() and Path(clang_bin).is_file():
+            res_str = _CACHED_BARE_CLANG_RES_DIRS.get(clang_bin)
+            if res_str is None:
+                try:
+                    from src.export_env import _prepare_clang_resource_dir
+
+                    shim_wd = Path(tempfile.gettempdir()) / "apple-cross-bare-clang-res"
+                    shim_wd.mkdir(parents=True, exist_ok=True)
+                    res_dir = _prepare_clang_resource_dir(
+                        shim_wd, None, clang_exe_override=clang_bin
+                    )
+                    res_str = str(res_dir) if (res_dir and res_dir.is_dir()) else ""
+                except Exception:
+                    res_str = ""
+                _CACHED_BARE_CLANG_RES_DIRS[clang_bin] = res_str
+            if res_str:
+                flags.extend(["-resource-dir", res_str])
     return flags
 
 
@@ -2678,6 +2983,1055 @@ def discover_flutter_ios_icon(project_dir: Path) -> Path | None:
     return None
 
 
+
+# ---------------------------------------------------------------------------
+# F53: Dart Native Assets (`hook/build.dart` + `package:hooks` / `package:code_assets`)
+# ---------------------------------------------------------------------------
+
+
+def discover_native_asset_hook_packages(project_dir: Path) -> list[tuple[str, Path]]:
+    """Discover all packages (dependencies + root app package) providing `hook/build.dart` (F53)."""
+    proj = project_dir.resolve()
+    app_pub = _parse_pubspec(proj)
+    app_pkg_name = str(app_pub.get("name") or proj.name).strip() or proj.name
+    raw_deps = app_pub.get("dependencies")
+    direct_deps = set(raw_deps.keys()) if isinstance(raw_deps, dict) else set()
+    locked_pkgs = _parse_pubspec_lock(proj)
+
+    dep_roots: dict[str, Path] = {}
+    pkg_cfg_path = _find_dart_package_config(proj)
+    if pkg_cfg_path is not None and pkg_cfg_path.is_file():
+        try:
+            cfg_data = json.loads(pkg_cfg_path.read_text(encoding="utf-8"))
+            for item in cfg_data.get("packages") or []:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                root_uri = str(item.get("rootUri") or "").strip()
+                if not name or not root_uri:
+                    continue
+                resolved = _resolve_package_config_uri(root_uri, pkg_cfg_path)
+                if resolved is None or not resolved.is_dir():
+                    continue
+                if resolved == proj or name == app_pkg_name:
+                    continue
+                lock_meta = locked_pkgs.get(name)
+                if (
+                    isinstance(lock_meta, dict)
+                    and str(lock_meta.get("dependency") or "").strip().lower() == "direct dev"
+                    and name not in direct_deps
+                ):
+                    continue
+                dep_roots[name] = resolved
+        except (OSError, json.JSONDecodeError) as exc:
+            log_warn(f"Failed reading {pkg_cfg_path} for Dart Native Assets hooks: {exc}")
+
+    ordered: list[tuple[str, Path]] = []
+    for name in sorted(dep_roots.keys()):
+        rdir = dep_roots[name]
+        if (rdir / "hook" / "build.dart").is_file():
+            ordered.append((name, rdir))
+
+    if (proj / "hook" / "build.dart").is_file():
+        ordered.append((app_pkg_name, proj))
+    return ordered
+
+
+def _rewrite_macho_dylib_install_name(dylib_path: Path, new_install_name: str) -> None:
+    """Rewrite a 64-bit Mach-O `MH_DYLIB` `LC_ID_DYLIB` load command to `new_install_name` (F53).
+
+    Uses `llvm-install-name-tool -id` when available, with a pure-Python Mach-O load-command
+    binary rewriter fallback so Cargo `cdylib` absolute build paths become `@rpath/<fw>.framework/<fw>`.
+    """
+    inst_tool = (
+        find_llvm_tool("llvm-install-name-tool")
+        or which_linux_tool("install_name_tool")
+        or shutil.which("llvm-install-name-tool")
+        or shutil.which("install_name_tool")
+    )
+    if inst_tool:
+        res = run_cmd([inst_tool, "-id", new_install_name, str(dylib_path)], check=False, capture_output=True)
+        if res.returncode == 0:
+            align_macho64_linkedit_stroff_file(dylib_path)
+            return
+
+    raw = bytearray(dylib_path.read_bytes())
+    if len(raw) < 32 or raw[:4] != b"\xcf\xfa\xed\xfe":
+        return
+    _magic, _cpu, _sub, filetype, ncmds, sizeofcmds, _flags, _res = struct.unpack_from("<IIIIIIII", raw, 0)
+    if filetype != 6:  # MH_DYLIB = 6
+        return
+
+    # Find LC_ID_DYLIB (0x0d) and earliest section/segment payload offset
+    LC_ID_DYLIB = 0x0D
+    LC_SEGMENT_64 = 0x19
+    pos = 32
+    id_off = -1
+    id_size = 0
+    id_ts = 2
+    id_cur_ver = 0x00010000
+    id_compat_ver = 0x00010000
+    min_sect_fileoff = len(raw)
+
+    for _ in range(ncmds):
+        if pos + 8 > len(raw):
+            return
+        cmd, cmdsize = struct.unpack_from("<II", raw, pos)
+        if cmdsize < 8 or pos + cmdsize > len(raw):
+            return
+        if cmd == LC_ID_DYLIB and cmdsize >= 24:
+            id_off = pos
+            id_size = cmdsize
+            _str_off, id_ts, id_cur_ver, id_compat_ver = struct.unpack_from("<IIII", raw, pos + 8)
+        elif cmd == LC_SEGMENT_64 and cmdsize >= 72:
+            nsects = struct.unpack_from("<I", raw, pos + 64)[0]
+            spos = pos + 72
+            for _s in range(nsects):
+                if spos + 80 > pos + cmdsize:
+                    break
+                sect_size = struct.unpack_from("<Q", raw, spos + 40)[0]
+                sect_off = struct.unpack_from("<I", raw, spos + 48)[0]
+                if sect_size > 0 and sect_off > 0:
+                    min_sect_fileoff = min(min_sect_fileoff, sect_off)
+                spos += 80
+        pos += cmdsize
+
+    name_bytes = new_install_name.encode("utf-8") + b"\x00"
+    new_cmdsize = (24 + len(name_bytes) + 7) & ~7
+    new_cmd = bytearray(new_cmdsize)
+    struct.pack_into(
+        "<IIIIII",
+        new_cmd,
+        0,
+        LC_ID_DYLIB,
+        new_cmdsize,
+        24,
+        id_ts,
+        id_cur_ver,
+        id_compat_ver,
+    )
+    new_cmd[24 : 24 + len(name_bytes)] = name_bytes
+
+    cmds_end = 32 + sizeofcmds
+    if id_off != -1:
+        new_sizeofcmds = sizeofcmds - id_size + new_cmdsize
+        if 32 + new_sizeofcmds > min_sect_fileoff:
+            return
+        tail = bytes(raw[id_off + id_size : cmds_end])
+        raw[id_off : id_off + new_cmdsize] = new_cmd
+        raw[id_off + new_cmdsize : id_off + new_cmdsize + len(tail)] = tail
+        if new_sizeofcmds < sizeofcmds:
+            raw[32 + new_sizeofcmds : cmds_end] = b"\x00" * (sizeofcmds - new_sizeofcmds)
+        struct.pack_into("<I", raw, 20, new_sizeofcmds)
+    else:
+        new_sizeofcmds = sizeofcmds + new_cmdsize
+        if 32 + new_sizeofcmds > min_sect_fileoff:
+            return
+        raw[cmds_end : cmds_end + new_cmdsize] = new_cmd
+        struct.pack_into("<II", raw, 16, ncmds + 1, new_sizeofcmds)
+
+    dylib_path.write_bytes(bytes(raw))
+    align_macho64_linkedit_stroff_file(dylib_path)
+
+
+def wrap_dylib_into_ios_framework(
+    dylib_src: str | Path,
+    *,
+    framework_name: str,
+    output_dir: str | Path,
+    bundle_id: str = "",
+    version: str = "1.0.0",
+    min_ios_version: str = "16.0",
+) -> Path:
+    """Package a compiled `aarch64-apple-ios` `.dylib` into `Frameworks/<name>.framework/<name>` (F53)."""
+    src_p = Path(os.path.abspath(str(dylib_src)))
+    if not src_p.is_file():
+        raise FileNotFoundError(f"Native CodeAsset dylib not found: {src_p}")
+    fw_name = re.sub(r"[^A-Za-z0-9_]", "_", framework_name.strip()).strip("_") or "native_asset"
+    out_root = Path(os.path.abspath(str(output_dir)))
+    fw_dir = out_root / f"{fw_name}.framework"
+    if fw_dir.exists():
+        shutil.rmtree(fw_dir)
+    fw_dir.mkdir(parents=True, exist_ok=True)
+    dst_bin = fw_dir / fw_name
+    shutil.copy2(src_p, dst_bin)
+    ensure_executable([dst_bin])
+    _rewrite_macho_dylib_install_name(dst_bin, f"@rpath/{fw_name}.framework/{fw_name}")
+    ensure_executable([dst_bin])
+
+    eff_bid = bundle_id.strip() or f"org.applecross.nativeassets.{fw_name}"
+    fw_plist = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleExecutable": fw_name,
+        "CFBundleIdentifier": eff_bid.replace("_", "-"),
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": fw_name,
+        "CFBundlePackageType": "FMWK",
+        "CFBundleShortVersionString": version or "1.0.0",
+        "CFBundleSupportedPlatforms": ["iPhoneOS"],
+        "CFBundleVersion": "1",
+        "MinimumOSVersion": min_ios_version,
+        "UIDeviceFamily": [1, 2],
+    }
+    (fw_dir / "Info.plist").write_bytes(plistlib.dumps(fw_plist, fmt=plistlib.FMT_XML, sort_keys=True))
+    return fw_dir
+
+
+def _derive_framework_name_from_asset_id(asset_id: str, used_names: set[str]) -> str:
+    raw = asset_id.strip()
+    if raw.startswith("package:"):
+        raw = raw[len("package:") :]
+    parts = [p for p in raw.split("/") if p]
+    pkg_part = re.sub(r"[^A-Za-z0-9_]", "_", parts[0]) if parts else "native_asset"
+    leaf = parts[-1] if len(parts) > 1 else pkg_part
+    if leaf.endswith(".dart"):
+        leaf = leaf[:-5]
+    cand = re.sub(r"[^A-Za-z0-9_]", "_", leaf).strip("_") or pkg_part
+    if cand.lower() in ("ffi", "bindings", "native", "lib", "src"):
+        cand = f"{pkg_part}_{cand}"
+    base = cand
+    idx = 2
+    while cand in used_names:
+        cand = f"{base}_{idx}"
+        idx += 1
+    used_names.add(cand)
+    return cand
+
+
+def _prepare_ios_hook_toolchain_shims(
+    work_dir: Path,
+    *,
+    ios_sdk: Path | None,
+    clang_bin: str,
+    clangxx_bin: str,
+    min_ios_version: str,
+) -> dict[str, str]:
+    """Create space-free single-file compiler/linker/`xcrun` shims for `hook/build.dart` & Cargo (F53)."""
+    import shlex
+
+    shim_dir = work_dir / "hook-toolchain-bin"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+
+    ar_bin = (
+        find_llvm_tool("llvm-ar")
+        or which_linux_tool("ios-arm64-ar")
+        or which_linux_tool("ar")
+        or shutil.which("ar")
+        or "ar"
+    )
+    ld_bin = (
+        which_linux_tool("macos-ld64")
+        or shutil.which("macos-ld64")
+        or find_llvm_tool("ld64.lld")
+        or clang_bin
+    )
+    strip_bin = find_llvm_tool("llvm-strip") or shutil.which("strip") or "strip"
+    ranlib_bin = find_llvm_tool("llvm-ranlib") or shutil.which("ranlib") or "ranlib"
+
+    c_flags = _ios_clang_base_flags(clang_bin, ios_sdk=ios_sdk, min_ios_version=min_ios_version)
+    cxx_flags = _ios_clang_base_flags(clangxx_bin, ios_sdk=ios_sdk, min_ios_version=min_ios_version)
+
+    cc_shim = shim_dir / "apple-cross-ios-clang"
+    cxx_shim = shim_dir / "apple-cross-ios-clang++"
+    if os.name != "nt":
+        c_flags_q = " ".join(shlex.quote(x) for x in c_flags)
+        cxx_flags_q = " ".join(shlex.quote(x) for x in cxx_flags)
+        cc_shim.write_text(
+            f"#!/usr/bin/env bash\nexec {shlex.quote(clang_bin)} {c_flags_q} \"$@\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        cxx_shim.write_text(
+            f"#!/usr/bin/env bash\nexec {shlex.quote(clangxx_bin)} {cxx_flags_q} \"$@\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ensure_executable([cc_shim, cxx_shim])
+
+        if sys.platform != "darwin" and not (which_linux_tool("xcrun") or shutil.which("xcrun")):
+            sdk_str = str(ios_sdk) if ios_sdk is not None else ""
+            xcrun_shim = shim_dir / "xcrun"
+            xcrun_shim.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "FIND_MODE=0\n"
+                "while [ $# -gt 0 ]; do\n"
+                '  case "$1" in\n'
+                "    --sdk|-sdk) shift 2 || break ;;\n"
+                "    --show-sdk-path) echo " + shlex.quote(sdk_str) + "; exit 0 ;;\n"
+                "    --show-sdk-platform-path) echo " + shlex.quote(sdk_str) + "; exit 0 ;;\n"
+                "    --show-sdk-version|--show-sdk-platform-version) echo " + shlex.quote(min_ios_version) + "; exit 0 ;;\n"
+                "    --show-sdk-build-version) echo '24A335'; exit 0 ;;\n"
+                "    --find|-f) FIND_MODE=1; shift ;;\n"
+                "    --run|-r|--log|--verbose|-n|--no-cache|-k|--kill-cache) shift ;;\n"
+                "    *) break ;;\n"
+                "  esac\n"
+                "done\n"
+                "TOOL=${1:-}\n"
+                '[ -z "$TOOL" ] && exit 0\n'
+                "shift || true\n"
+                'case "$TOOL" in\n'
+                f"  clang|cc) RESOLVED={shlex.quote(str(cc_shim))} ;;\n"
+                f"  clang++|c++) RESOLVED={shlex.quote(str(cxx_shim))} ;;\n"
+                f"  ar) RESOLVED={shlex.quote(str(ar_bin))} ;;\n"
+                f"  ranlib) RESOLVED={shlex.quote(str(ranlib_bin))} ;;\n"
+                f"  strip) RESOLVED={shlex.quote(str(strip_bin))} ;;\n"
+                f"  ld) RESOLVED={shlex.quote(str(ld_bin))} ;;\n"
+                '  *) RESOLVED=$(command -v "$TOOL" || echo "$TOOL") ;;\n'
+                "esac\n"
+                'if [ "$FIND_MODE" -eq 1 ]; then echo "$RESOLVED"; exit 0; fi\n'
+                'exec "$RESOLVED" "$@"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            ensure_executable([xcrun_shim])
+        eff_cc = str(cc_shim)
+        eff_cxx = str(cxx_shim)
+    else:
+        eff_cc = clang_bin
+        eff_cxx = clangxx_bin
+
+    return {
+        "bin_dir": str(shim_dir),
+        "cc": eff_cc,
+        "cxx": eff_cxx,
+        "ar": str(ar_bin),
+        "ld": str(ld_bin),
+    }
+
+
+def _maybe_ensure_rust_ios_target(hook_packages: Sequence[tuple[str, Path]]) -> None:
+    """Auto-install `aarch64-apple-ios` Rust stdlib via `rustup` when a hook package uses Rust (F53)."""
+    rustup_bin = shutil.which("rustup") or which_linux_tool("rustup")
+    if not rustup_bin:
+        return
+    uses_rust = False
+    for _pkg_name, pkg_root in hook_packages:
+        hook_file = pkg_root / "hook" / "build.dart"
+        if hook_file.is_file():
+            txt = hook_file.read_text(encoding="utf-8", errors="ignore")
+            if "cargo" in txt.lower() or "rust" in txt.lower():
+                uses_rust = True
+                break
+        if any(pkg_root.glob("**/Cargo.toml")):
+            uses_rust = True
+            break
+    if not uses_rust:
+        return
+    chk = run_cmd([rustup_bin, "target", "list", "--installed"], check=False, capture_output=True)
+    if chk.returncode == 0 and "aarch64-apple-ios" in chk.stdout.splitlines():
+        return
+    log_info("Installing Rust target `aarch64-apple-ios` via rustup for Dart Native Assets hook...")
+    run_cmd([rustup_bin, "target", "add", "aarch64-apple-ios"], check=False)
+
+
+def _resolve_hook_asset_file_path(raw_file: str, base_dir: Path) -> Path | None:
+    val = (raw_file or "").strip()
+    if not val:
+        return None
+    if val.lower().startswith("file://"):
+        parsed = urlparse(val)
+        p = Path(url2pathname(unquote(parsed.path)))
+        return p.resolve()
+    p = Path(val)
+    if not p.is_absolute():
+        p = (base_dir / p).resolve()
+    return p
+
+
+def _parse_hook_emitted_code_assets(
+    output_json: Mapping[str, Any],
+    *,
+    package_name: str,
+    package_root: Path,
+) -> list[dict[str, Any]]:
+    """Extract emitted `code_assets/code` (and legacy `native_code`) entries from `output.json`."""
+    raw_items: list[Any] = []
+    for key in ("assets", "assets_for_linking", "assetsForLinking"):
+        val = output_json.get(key)
+        if isinstance(val, list):
+            raw_items.extend(val)
+        elif isinstance(val, dict):
+            for nested in val.values():
+                if isinstance(nested, list):
+                    raw_items.extend(nested)
+
+    parsed_list: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        asset_type = str(item.get("type") or "").strip()
+        if asset_type and asset_type not in (
+            "code_assets/code",
+            "native_code",
+            "native_assets_cli/native_code",
+        ):
+            continue
+        payload = item.get("encoding") if isinstance(item.get("encoding"), dict) else item
+        raw_id = str(payload.get("id") or item.get("id") or "").strip()
+        if not raw_id:
+            continue
+        if not raw_id.startswith("package:"):
+            raw_id = f"package:{package_name}/{raw_id.lstrip('/')}"
+        raw_file = str(payload.get("file") or item.get("file") or "").strip()
+        lm = payload.get("link_mode") or item.get("link_mode") or {}
+        if isinstance(lm, dict):
+            lm_type = str(lm.get("type") or "dynamic_loading_bundle").strip()
+            lm_uri = str(lm.get("uri") or "").strip()
+        else:
+            lm_str = str(lm).strip().lower()
+            lm_type = "static" if lm_str == "static" else "dynamic_loading_bundle"
+            lm_uri = ""
+        if not raw_file and lm_uri and lm_type != "dynamic_loading_system":
+            raw_file = lm_uri
+        parsed_list.append(
+            {
+                "id": raw_id,
+                "package_name": package_name,
+                "file": _resolve_hook_asset_file_path(raw_file, package_root),
+                "link_mode_type": lm_type,
+                "system_uri": lm_uri,
+                "raw": item,
+            }
+        )
+    return parsed_list
+
+
+def format_native_assets_yaml(manifest_map: Mapping[str, Sequence[str]]) -> str:
+    """Render `native_assets.yaml` consumed by `frontend_server --native-assets` AND `NativeAssetsManifest.json`."""
+    lines = [
+        "format-version:",
+        "  - 1",
+        "  - 0",
+        "  - 0",
+        "native-assets:",
+        "  ios_arm64:",
+    ]
+    for asset_id in sorted(manifest_map.keys()):
+        target = list(manifest_map[asset_id])
+        escaped_id = json.dumps(asset_id)
+        lines.append(f"    {escaped_id}:")
+        for elem in target:
+            lines.append(f"      - {json.dumps(str(elem))}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_dart_native_assets_build_hooks(
+    tools: FlutterHostTools,
+    *,
+    project_dir: Path,
+    work_dir: Path,
+    frameworks_out_dir: Path,
+    build_mode: str = "release",
+    bundle_id: str = "",
+    version: str = "1.0.0",
+    min_ios_version: str = "16.0",
+    ios_sdk: Path | None = None,
+    clang_bin: str = "",
+    clangxx_bin: str = "",
+) -> NativeAssetsBuildResult:
+    """Discover and execute Dart Native Assets `hook/build.dart` (+ `hook/link.dart`) for iOS ARM64 (F53).
+
+    Injects full `aarch64-apple-ios` Cargo + C/C++ cross-compilation environment variables,
+    packages emitted `CodeAsset` `.dylib` / `.a` artifacts into `Frameworks/<name>.framework/<name>`
+    with `@rpath/<name>.framework/<name>` `LC_ID_DYLIB` + 8-byte `stroff` alignment, and generates
+    both compile-time `native_assets.yaml` and runtime `NativeAssetsManifest.json`.
+    """
+    proj = project_dir.resolve()
+    hook_pkgs = discover_native_asset_hook_packages(proj)
+    if not hook_pkgs:
+        return NativeAssetsBuildResult(
+            assets=(),
+            embedded_frameworks=(),
+            force_load_archives=(),
+            native_assets_yaml=None,
+            manifest_json={},
+        )
+
+    _maybe_ensure_rust_ios_target(hook_pkgs)
+    clang = clang_bin.strip() or _find_ios_clang(cxx=False)
+    clangxx = clangxx_bin.strip() or _find_ios_clang(cxx=True)
+    shims = _prepare_ios_hook_toolchain_shims(
+        work_dir,
+        ios_sdk=ios_sdk,
+        clang_bin=clang,
+        clangxx_bin=clangxx,
+        min_ios_version=min_ios_version,
+    )
+
+    hook_env = dict(os.environ)
+    hook_env["PATH"] = f"{shims['bin_dir']}{os.pathsep}{hook_env.get('PATH', '')}"
+    if ios_sdk is not None and ios_sdk.is_dir():
+        hook_env["SDKROOT"] = str(ios_sdk)
+        hook_env["IPHONEOS_SDKROOT"] = str(ios_sdk)
+    hook_env["IPHONEOS_DEPLOYMENT_TARGET"] = min_ios_version
+    hook_env["CC_aarch64_apple_ios"] = shims["cc"]
+    hook_env["CXX_aarch64_apple_ios"] = shims["cxx"]
+    hook_env["AR_aarch64_apple_ios"] = shims["ar"]
+    hook_env["CARGO_TARGET_AARCH64_APPLE_IOS_LINKER"] = shims["cc"]
+    # Clear host-only Linux RUSTFLAGS (like -C target-cpu=native) so cargo --target aarch64-apple-ios succeeds cleanly
+    if "-C target-cpu=native" in hook_env.get("RUSTFLAGS", ""):
+        hook_env["RUSTFLAGS"] = hook_env["RUSTFLAGS"].replace("-C target-cpu=native", "").strip()
+
+    pkg_cfg = _find_dart_package_config(proj)
+    ios_target_major = _parse_ios_version_tuple(min_ios_version)[0]
+    mode = (build_mode or "release").strip().lower()
+    hooks_root = work_dir / "dart_native_assets"
+    shared_root = hooks_root / "shared"
+    shared_root.mkdir(parents=True, exist_ok=True)
+
+    dep_encoded_assets: dict[str, list[Any]] = {}
+    collected_raw_assets: list[dict[str, Any]] = []
+
+    for pkg_name, pkg_root in hook_pkgs:
+        hook_script = pkg_root / "hook" / "build.dart"
+        link_script = pkg_root / "hook" / "link.dart"
+        has_link_hook = link_script.is_file() and mode in ("release", "profile")
+
+        pkg_out_dir = hooks_root / "build" / pkg_name
+        pkg_shared_dir = shared_root / pkg_name
+        pkg_out_dir.mkdir(parents=True, exist_ok=True)
+        pkg_shared_dir.mkdir(parents=True, exist_ok=True)
+        out_file = pkg_out_dir / "output.json"
+
+        code_assets_ext = {
+            "target_os": "ios",
+            "target_architecture": "arm64",
+            "link_mode_preference": "dynamic",
+            "ios": {
+                "target_sdk": "iphoneos",
+                "target_version": ios_target_major,
+            },
+            "c_compiler": {
+                "ar": shims["ar"],
+                "cc": shims["cc"],
+                "ld": shims["ld"],
+            },
+        }
+        build_input: dict[str, Any] = {
+            "assets": dict(dep_encoded_assets),
+            "config": {
+                "build_asset_types": ["code_assets/code", "native_code"],
+                "linking_enabled": bool(has_link_hook),
+                "extensions": {
+                    "code_assets": code_assets_ext,
+                },
+            },
+            "out_dir": str(pkg_out_dir),
+            "out_dir_shared": str(pkg_shared_dir),
+            "out_file": str(out_file),
+            "package_name": pkg_name,
+            "package_root": str(pkg_root),
+            "user_defines": {},
+            # Legacy native_assets_cli v1.4 top-level compatibility fields
+            "version": "1.9.0",
+            "build_mode": "release" if mode in ("release", "profile") else "debug",
+            "dry_run": False,
+            "target_os": "ios",
+            "target_architecture": "arm64",
+            "target_ios_sdk": "iphoneos",
+            "target_ios_version": ios_target_major,
+            "link_mode_preference": "dynamic",
+            "supported_asset_types": ["code_assets/code", "native_code"],
+            "c_compiler": code_assets_ext["c_compiler"],
+        }
+        input_path = pkg_out_dir / "input.json"
+        input_path.write_text(json.dumps(build_input, indent=2) + "\n", encoding="utf-8")
+
+        dart_cmd = [str(tools.dart_bin)]
+        if pkg_cfg is not None and pkg_cfg.is_file():
+            dart_cmd.append(f"--packages={pkg_cfg}")
+        dart_cmd.extend([str(hook_script), f"--config={input_path}"])
+        log_info(f"Running Dart Native Assets hook/build.dart for package `{pkg_name}` (ios-arm64)...")
+        run_cmd(dart_cmd, cwd=pkg_root, env=hook_env)
+
+        actual_out = out_file if out_file.is_file() else (pkg_out_dir / "build_output.json")
+        if not actual_out.is_file():
+            raise FlutterIosBuildError(
+                f"Dart Native Assets hook {hook_script} did not emit {out_file}"
+            )
+        out_data = json.loads(actual_out.read_text(encoding="utf-8"))
+        status = str(out_data.get("status") or "success").strip().lower()
+        if status not in ("", "success", "ok"):
+            raise FlutterIosBuildError(
+                f"Dart Native Assets hook {hook_script} reported failure: {out_data}"
+            )
+
+        if has_link_hook:
+            link_dir = hooks_root / "link" / pkg_name
+            link_dir.mkdir(parents=True, exist_ok=True)
+            link_out_file = link_dir / "output.json"
+            for_linking = (
+                out_data.get("assets_for_linking", {}).get(pkg_name)
+                if isinstance(out_data.get("assets_for_linking"), dict)
+                else (out_data.get("assetsForLinking", {}).get(pkg_name) if isinstance(out_data.get("assetsForLinking"), dict) else [])
+            ) or []
+            link_input = dict(build_input)
+            link_input["assets"] = for_linking
+            link_input["out_dir"] = str(link_dir)
+            link_input["out_file"] = str(link_out_file)
+            link_in_path = link_dir / "input.json"
+            link_in_path.write_text(json.dumps(link_input, indent=2) + "\n", encoding="utf-8")
+            link_cmd = [str(tools.dart_bin)]
+            if pkg_cfg is not None and pkg_cfg.is_file():
+                link_cmd.append(f"--packages={pkg_cfg}")
+            link_cmd.extend([str(link_script), f"--config={link_in_path}"])
+            run_cmd(link_cmd, cwd=pkg_root, env=hook_env)
+            if link_out_file.is_file():
+                link_data = json.loads(link_out_file.read_text(encoding="utf-8"))
+                collected_raw_assets.extend(
+                    _parse_hook_emitted_code_assets(link_data, package_name=pkg_name, package_root=pkg_root)
+                )
+
+        emitted = _parse_hook_emitted_code_assets(out_data, package_name=pkg_name, package_root=pkg_root)
+        collected_raw_assets.extend(emitted)
+        if isinstance(out_data.get("assets"), list):
+            dep_encoded_assets[pkg_name] = list(out_data["assets"])
+
+    if not collected_raw_assets:
+        return NativeAssetsBuildResult(
+            assets=(),
+            embedded_frameworks=(),
+            force_load_archives=(),
+            native_assets_yaml=None,
+            manifest_json={},
+        )
+
+    frameworks_out_dir.mkdir(parents=True, exist_ok=True)
+    used_fw_names: set[str] = {"Flutter", "App"}
+    built_items: list[NativeCodeAssetItem] = []
+    embedded_fws: list[Path] = []
+    force_loads: list[Path] = []
+    file_to_fw: dict[Path, tuple[str, Path]] = {}
+    manifest_entries: dict[str, tuple[str, ...]] = {}
+
+    for entry in collected_raw_assets:
+        aid = str(entry["id"])
+        pname = str(entry["package_name"])
+        lm_type = str(entry["link_mode_type"])
+        src_file: Path | None = entry["file"]
+        sys_uri = str(entry["system_uri"] or "")
+
+        if lm_type == "dynamic_loading_process":
+            rt_target: tuple[str, ...] = ("process",)
+            built_items.append(
+                NativeCodeAssetItem(
+                    asset_id=aid,
+                    package_name=pname,
+                    link_mode_type=lm_type,
+                    runtime_target=rt_target,
+                )
+            )
+            manifest_entries[aid] = rt_target
+            continue
+
+        if lm_type == "dynamic_loading_executable":
+            rt_target = ("executable",)
+            built_items.append(
+                NativeCodeAssetItem(
+                    asset_id=aid,
+                    package_name=pname,
+                    link_mode_type=lm_type,
+                    source_file=src_file,
+                    runtime_target=rt_target,
+                )
+            )
+            if src_file is not None and src_file.is_file() and src_file.suffix.lower() == ".a":
+                force_loads.append(src_file)
+            manifest_entries[aid] = rt_target
+            continue
+
+        if lm_type == "dynamic_loading_system":
+            clean_sys = sys_uri
+            if clean_sys.lower().startswith("file://"):
+                clean_sys = url2pathname(unquote(urlparse(clean_sys).path))
+            rt_target = ("system", clean_sys or sys_uri)
+            built_items.append(
+                NativeCodeAssetItem(
+                    asset_id=aid,
+                    package_name=pname,
+                    link_mode_type=lm_type,
+                    runtime_target=rt_target,
+                )
+            )
+            manifest_entries[aid] = rt_target
+            continue
+
+        if src_file is None or not src_file.is_file():
+            raise FlutterIosBuildError(
+                f"Dart Native Assets CodeAsset {aid!r} file does not exist: {src_file}"
+            )
+
+        # Deduplicate when multiple `@Native` asset IDs point to the exact same compiled binary
+        if src_file in file_to_fw:
+            fw_name, fw_dir = file_to_fw[src_file]
+        else:
+            fw_name = _derive_framework_name_from_asset_id(aid, used_fw_names)
+            is_static = lm_type == "static" or src_file.suffix.lower() == ".a" or src_file.read_bytes()[:8] == b"!<arch>\n"
+            if is_static:
+                force_loads.append(src_file)
+                fw_dir = build_cargokit_dylib_framework(
+                    src_file,
+                    framework_name=fw_name,
+                    output_dir=frameworks_out_dir,
+                    bundle_id=f"{bundle_id}.{fw_name}" if bundle_id else f"org.applecross.nativeassets.{fw_name}",
+                    version=version,
+                    min_ios_version=min_ios_version,
+                    ios_sdk=ios_sdk,
+                    clang_bin=clang,
+                )
+            else:
+                fw_dir = wrap_dylib_into_ios_framework(
+                    src_file,
+                    framework_name=fw_name,
+                    output_dir=frameworks_out_dir,
+                    bundle_id=f"{bundle_id}.{fw_name}" if bundle_id else f"org.applecross.nativeassets.{fw_name}",
+                    version=version,
+                    min_ios_version=min_ios_version,
+                )
+            file_to_fw[src_file] = (fw_name, fw_dir)
+            embedded_fws.append(fw_dir)
+
+        rt_target = ("absolute", f"@rpath/{fw_name}.framework/{fw_name}")
+        manifest_entries[aid] = rt_target
+        built_items.append(
+            NativeCodeAssetItem(
+                asset_id=aid,
+                package_name=pname,
+                link_mode_type=lm_type,
+                source_file=src_file,
+                framework_name=fw_name,
+                framework_dir=fw_dir,
+                runtime_target=rt_target,
+            )
+        )
+
+    yaml_path = work_dir / "native_assets.yaml"
+    yaml_path.write_text(format_native_assets_yaml(manifest_entries), encoding="utf-8", newline="\n")
+    manifest_json = {
+        "format-version": [1, 0, 0],
+        "native-assets": {
+            "ios_arm64": {k: list(v) for k, v in sorted(manifest_entries.items())},
+        },
+    }
+    log_info(
+        f"Packaged {len(built_items)} Dart Native Assets CodeAsset(s) into {len(embedded_fws)} embedded iOS framework(s)."
+    )
+    return NativeAssetsBuildResult(
+        assets=tuple(built_items),
+        embedded_frameworks=tuple(embedded_fws),
+        force_load_archives=tuple(dict.fromkeys(force_loads)),
+        native_assets_yaml=yaml_path,
+        manifest_json=manifest_json,
+    )
+
+
+# ---------------------------------------------------------------------------
+# F54: iOS 26+ Multi-File SwiftUI Hybrid Host & SDK Compatibility Helpers
+# ---------------------------------------------------------------------------
+
+_STANDARD_IOS_FRAMEWORKS: frozenset[str] = frozenset(
+    {
+        "AVFoundation",
+        "AVKit",
+        "Accelerate",
+        "ActivityKit",
+        "AudioToolbox",
+        "AuthenticationServices",
+        "BackgroundTasks",
+        "CFNetwork",
+        "Charts",
+        "Combine",
+        "Contacts",
+        "CoreAnimation",
+        "CoreAudio",
+        "CoreBluetooth",
+        "CoreData",
+        "CoreFoundation",
+        "CoreGraphics",
+        "CoreHaptics",
+        "CoreImage",
+        "CoreLocation",
+        "CoreMedia",
+        "CoreML",
+        "CoreMotion",
+        "CoreServices",
+        "CoreTelephony",
+        "CoreText",
+        "CoreVideo",
+        "CryptoKit",
+        "DeviceCheck",
+        "EventKit",
+        "FileProvider",
+        "Foundation",
+        "GameController",
+        "GameplayKit",
+        "HealthKit",
+        "ImageIO",
+        "Intents",
+        "JavaScriptCore",
+        "LinkPresentation",
+        "LocalAuthentication",
+        "MapKit",
+        "MediaPlayer",
+        "MessageUI",
+        "Metal",
+        "MetalKit",
+        "MetalPerformanceShaders",
+        "MetricKit",
+        "NaturalLanguage",
+        "Network",
+        "NetworkExtension",
+        "NotificationCenter",
+        "OSLog",
+        "Observation",
+        "PDFKit",
+        "PassKit",
+        "PencilKit",
+        "Photos",
+        "PhotosUI",
+        "PushKit",
+        "QuartzCore",
+        "QuickLook",
+        "ReplayKit",
+        "SafariServices",
+        "SceneKit",
+        "Security",
+        "SensorKit",
+        "Social",
+        "SoundAnalysis",
+        "Speech",
+        "SpriteKit",
+        "StoreKit",
+        "SwiftData",
+        "SwiftUI",
+        "SystemConfiguration",
+        "TipKit",
+        "UIKit",
+        "UniformTypeIdentifiers",
+        "UserNotifications",
+        "VideoToolbox",
+        "Vision",
+        "VisionKit",
+        "WatchConnectivity",
+        "WebKit",
+        "WidgetKit",
+    }
+)
+
+
+def ensure_ios_sdk_backgroundtasks_tbd(ios_sdk: Path | None) -> None:
+    """Idempotently ensure `BGContinuedProcessingTask` & `BGContinuedProcessingTaskRequest`
+    exist in synthesized `iPhoneOS.sdk`'s `BackgroundTasks.tbd` (F54)."""
+    if ios_sdk is None or not ios_sdk.is_dir():
+        return
+    try:
+        from src.synthesize_ios_sdk import _patch_ios_backgroundtasks_tbd
+
+        _patch_ios_backgroundtasks_tbd(ios_sdk, llvm_sys="ios")
+    except OSError:
+        pass
+
+
+def _infer_project_min_ios_version(project_dir: Path, requested_min_ios: str = "16.0") -> str:
+    """Infer effective `IPHONEOS_DEPLOYMENT_TARGET` from `Runner.xcodeproj/project.pbxproj` / `Podfile` (F54).
+
+    When `requested_min_ios` is at the default `'16.0'` and the upstream Xcode project targets
+    a newer iOS release (such as iOS `26.0` / `26.1` for `BGContinuedProcessingTask` & Liquid Glass
+    SwiftUI APIs), automatically upgrades the deployment target so unguarded iOS 26+ Swift APIs compile.
+    """
+    best_str = (requested_min_ios or "16.0").strip() or "16.0"
+    best_ver = _parse_ios_version_tuple(best_str)
+
+    pbxproj = project_dir / "ios" / "Runner.xcodeproj" / "project.pbxproj"
+    if pbxproj.is_file():
+        pbx_txt = pbxproj.read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(r'IPHONEOS_DEPLOYMENT_TARGET\s*=\s*"?([0-9]+(?:\.[0-9]+)?)"?\s*;', pbx_txt):
+            cand_s = m.group(1).strip()
+            cand_t = _parse_ios_version_tuple(cand_s)
+            if cand_t > best_ver:
+                best_ver = cand_t
+                best_str = cand_s
+
+    podfile = project_dir / "ios" / "Podfile"
+    if podfile.is_file():
+        pod_txt = podfile.read_text(encoding="utf-8", errors="replace")
+        m_pod = re.search(r"""(?m)^\s*platform\s*:ios\s*,\s*['"]([0-9]+(?:\.[0-9]+)?)['"]""", pod_txt)
+        if m_pod:
+            cand_s = m_pod.group(1).strip()
+            cand_t = _parse_ios_version_tuple(cand_s)
+            if cand_t > best_ver:
+                best_ver = cand_t
+                best_str = cand_s
+
+    return best_str
+
+
+def _discover_runner_sources_recursive(
+    project_dir: Path,
+    runner_dir: Path,
+) -> tuple[list[Path], list[Path], list[Path]]:
+    """Recursively discover `ios/Runner/**/*` C/ObjC/ObjC++, Swift, and header include directories (F54)."""
+    skip_dir_names = {
+        ".git",
+        ".svn",
+        ".symlinks",
+        ".build",
+        "build",
+        "deriveddata",
+        "pods",
+        "ephemeral",
+        "flutter",
+        "runner.xcodeproj",
+        "runner.xcworkspace",
+        "runnertests",
+        "runneruitests",
+    }
+    skip_dir_suffixes = (
+        ".xcassets",
+        ".lproj",
+        ".bundle",
+        ".framework",
+        ".xcframework",
+        ".storyboardc",
+        ".xcstrings",
+    )
+
+    c_sources: list[Path] = []
+    swift_sources: list[Path] = []
+    inc_dirs: list[Path] = [runner_dir.resolve()]
+    seen_files: set[Path] = set()
+
+    for root_str, dirnames, filenames in os.walk(runner_dir, followlinks=False):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if not d.startswith(".")
+            and d.lower() not in skip_dir_names
+            and not d.lower().endswith(skip_dir_suffixes)
+            and not d.lower().endswith("tests")
+        )
+        cur_dir = Path(root_str)
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            fp = (cur_dir / fname).resolve()
+            suf = fp.suffix.lower()
+            if suf in (".h", ".hpp"):
+                if fp.parent not in inc_dirs:
+                    inc_dirs.append(fp.parent)
+            elif suf in (".m", ".mm", ".c", ".cc", ".cpp") and fp not in seen_files:
+                seen_files.add(fp)
+                c_sources.append(fp)
+            elif suf == ".swift" and fp not in seen_files:
+                seen_files.add(fp)
+                swift_sources.append(fp)
+
+    # Also check project.pbxproj for relative source files outside ios/Runner (e.g. ios/Pigeon/*.swift)
+    pbxproj = project_dir / "ios" / "Runner.xcodeproj" / "project.pbxproj"
+    if pbxproj.is_file():
+        ios_root = project_dir / "ios"
+        pbx_txt = pbxproj.read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(
+            r'path\s*=\s*"?([^";\n]+\.(?:swift|m|mm|c|cc|cpp|h|hpp))"?\s*;',
+            pbx_txt,
+        ):
+            rel_p = m.group(1).strip()
+            if "$" in rel_p or "Pods/" in rel_p or "Flutter/" in rel_p or "Tests/" in rel_p:
+                continue
+            for base_cand in (ios_root, runner_dir):
+                cand = (base_cand / rel_p).resolve()
+                if cand.is_file() and (project_dir.resolve() in cand.parents):
+                    suf = cand.suffix.lower()
+                    if suf in (".h", ".hpp"):
+                        if cand.parent not in inc_dirs:
+                            inc_dirs.append(cand.parent)
+                    elif cand not in seen_files:
+                        seen_files.add(cand)
+                        if suf == ".swift":
+                            swift_sources.append(cand)
+                        else:
+                            c_sources.append(cand)
+                    break
+
+    # Prevent duplicate `_main` if Swift sources declare `@main` / `@UIApplicationMain` alongside a legacy `main.m`
+    if swift_sources and any(p.stem.lower() == "main" for p in c_sources):
+        swift_has_entry = False
+        entry_re = re.compile(r"(?m)^\s*@(?:main|UIApplicationMain)\b")
+        for sw_p in swift_sources:
+            try:
+                if entry_re.search(sw_p.read_text(encoding="utf-8", errors="ignore")):
+                    swift_has_entry = True
+                    break
+            except OSError:
+                pass
+        if swift_has_entry:
+            c_sources = [p for p in c_sources if p.stem.lower() != "main"]
+
+    return c_sources, swift_sources, inc_dirs
+
+
+def _scan_swift_imported_frameworks(
+    swift_files: Sequence[Path],
+    *,
+    ios_sdk: Path | None,
+    excluded_modules: set[str],
+) -> list[str]:
+    """Scan `import <Framework>` declarations across Swift files to auto-populate linker `-framework` flags (F54)."""
+    import_re = re.compile(
+        r"(?m)^\s*(?:@preconcurrency\s+)?(?:@_exported\s+)?import\s+"
+        r"(?:(?:struct|class|enum|protocol|func|var|let|typealias)\s+)?"
+        r"([A-Za-z_][A-Za-z0-9_]*)"
+    )
+    sdk_fw_root = (ios_sdk / "System" / "Library" / "Frameworks") if (ios_sdk is not None and ios_sdk.is_dir()) else None
+    found: list[str] = []
+    skip = {"Swift", "Darwin", "Dispatch", "ObjectiveC", "_Concurrency", "Flutter", "App"} | excluded_modules
+
+    for sf in swift_files:
+        try:
+            txt = sf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for m in import_re.finditer(txt):
+            mod = m.group(1).strip()
+            if mod in skip or mod in found:
+                continue
+            if sdk_fw_root is not None and sdk_fw_root.is_dir():
+                if (sdk_fw_root / f"{mod}.framework").is_dir():
+                    found.append(mod)
+            elif mod in _STANDARD_IOS_FRAMEWORKS:
+                found.append(mod)
+    return found
+
+
+def _discover_runner_entitlements(project_dir: Path, runner_dir: Path, build_mode: str) -> str:
+    """Auto-discover upstream `ios/Runner/*.entitlements` when `entitlements_path` is not explicitly set (F54)."""
+    pbxproj = project_dir / "ios" / "Runner.xcodeproj" / "project.pbxproj"
+    ios_dir = project_dir / "ios"
+    if pbxproj.is_file():
+        pbx_txt = pbxproj.read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(r'CODE_SIGN_ENTITLEMENTS\s*=\s*"?([^";\n]+\.entitlements)"?\s*;', pbx_txt):
+            rel = m.group(1).strip()
+            if "$" in rel:
+                continue
+            for base in (ios_dir, runner_dir):
+                cand = (base / rel).resolve()
+                if cand.is_file():
+                    return str(cand)
+
+    names = (
+        ("RunnerRelease.entitlements", "Runner.entitlements")
+        if build_mode != "debug"
+        else ("RunnerProfile.entitlements", "RunnerDebug.entitlements", "Runner.entitlements")
+    )
+    for name in names:
+        cand = runner_dir / name
+        if cand.is_file():
+            return str(cand.resolve())
+    return ""
+
+
 def build_flutter_ios(
     *,
     project_dir: str | Path = ".",
@@ -2710,9 +4064,11 @@ def build_flutter_ios(
     output_dir: str = "dist-flutter-ios",
     ipa_out: str = "",
     check_linkage: bool = True,
+    enable_native_assets: bool = True,
+    auto_build_gen_snapshot: str | bool = "auto",
     work_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """End-to-end zero-Mac Flutter iOS build producing a signed `.ipa`."""
+    """End-to-end zero-Mac Flutter iOS build producing a signed `.ipa` (F37-F43, F52-F54)."""
     proj = Path(os.path.abspath(str(project_dir)))
     if not proj.is_dir():
         raise FileNotFoundError(f"Flutter project directory not found: {proj}")
@@ -2730,9 +4086,13 @@ def build_flutter_ios(
         version=version,
         short_version=short_version,
     )
+    eff_min_ios = _infer_project_min_ios_version(proj, min_ios_version)
+    if eff_min_ios != min_ios_version:
+        log_info(f"Auto-upgraded iOS deployment target from {min_ios_version} to {eff_min_ios} (from Xcode project config).")
 
     ios_sdk_env = os.environ.get("IPHONEOS_SDKROOT", "").strip() or os.environ.get("SDKROOT", "").strip()
     ios_sdk = Path(ios_sdk_env) if ios_sdk_env and Path(ios_sdk_env).is_dir() else None
+    ensure_ios_sdk_backgroundtasks_tbd(ios_sdk)
 
     # 1. Stage Flutter.xcframework from GCS
     flutter_xcfw = fetch_flutter_xcframework(
@@ -2743,7 +4103,36 @@ def build_flutter_ios(
     )
     flutter_slice = resolve_xcframework_slice(flutter_xcfw, platform="ios", arch="arm64", simulator=False)
 
-    # 2. Prepare F39 federated Dart plugin registrant, compile app.dill and Flutter assets
+    fw_stage = wd / "frameworks"
+    fw_stage.mkdir(parents=True, exist_ok=True)
+    clang = _find_ios_clang(cxx=False)
+    clangxx = _find_ios_clang(cxx=True)
+
+    # 2. F53: Run Dart Native Assets (`hook/build.dart` + `code_assets`) BEFORE kernel compilation
+    if enable_native_assets:
+        native_assets_res = run_dart_native_assets_build_hooks(
+            tools,
+            project_dir=proj,
+            work_dir=wd,
+            frameworks_out_dir=fw_stage,
+            build_mode=mode,
+            bundle_id=meta["bundle_id"],
+            version=meta["short_version"],
+            min_ios_version=eff_min_ios,
+            ios_sdk=ios_sdk,
+            clang_bin=clang,
+            clangxx_bin=clangxx,
+        )
+    else:
+        native_assets_res = NativeAssetsBuildResult(
+            assets=(),
+            embedded_frameworks=(),
+            force_load_archives=(),
+            native_assets_yaml=None,
+            manifest_json={},
+        )
+
+    # 3. Prepare F39 federated Dart plugin registrant, compile app.dill and Flutter assets
     entry_path = (proj / target).resolve()
     if not entry_path.is_file():
         raise FileNotFoundError(f"Flutter entry Dart target not found: {entry_path}")
@@ -2762,13 +4151,18 @@ def build_flutter_ios(
         dart_defines=dart_defines,
         dart_plugin_registrant=registrant_res.registrant_path,
         auto_dart_plugin_registrant=False,
+        native_assets_yaml=native_assets_res.native_assets_yaml,
     )
     assets_dir = wd / "flutter_assets"
-    build_flutter_assets(proj, assets_dir, tools=tools, tree_shake_icons=tree_shake_icons)
+    build_flutter_assets(
+        proj,
+        assets_dir,
+        tools=tools,
+        tree_shake_icons=tree_shake_icons,
+        native_assets_manifest=native_assets_res.manifest_json,
+    )
 
-    # 3. Build App.framework (Release/Profile AOT or Debug JIT)
-    fw_stage = wd / "frameworks"
-    fw_stage.mkdir(parents=True, exist_ok=True)
+    # 4. Build App.framework (Release/Profile AOT or Debug JIT)
     if mode in ("release", "profile"):
         runner = resolve_ios_gen_snapshot(
             tools.engine_version,
@@ -2778,6 +4172,9 @@ def build_flutter_ios(
             companion_repo=gen_snapshot_repo,
             tool_cache_dir=tool_cache_dir or None,
             flutter_engine_cache_dir=flutter_xcfw.parent,
+            build_mode=mode,
+            auto_build_gen_snapshot=auto_build_gen_snapshot,
+            flutter_sdk=sdk_root,
         )
         app_fw = compile_aot_app_framework(
             dill_path=dill_path,
@@ -2786,7 +4183,7 @@ def build_flutter_ios(
             gen_snapshot=runner,
             bundle_id=meta["bundle_id"],
             version=meta["short_version"],
-            min_ios_version=min_ios_version,
+            min_ios_version=eff_min_ios,
             ios_sdk=ios_sdk,
         )
     else:
@@ -2798,31 +4195,105 @@ def build_flutter_ios(
             output_dir=fw_stage,
             bundle_id=meta["bundle_id"],
             version=meta["short_version"],
-            min_ios_version=min_ios_version,
+            min_ios_version=eff_min_ios,
             ios_sdk=ios_sdk,
             vm_snapshot_data=vm_snap if vm_snap.is_file() else None,
             isolate_snapshot_data=iso_snap if iso_snap.is_file() else None,
         )
 
-    # 4. Discover & compile native plugins (SwiftPM 3.44+, .podspec, Cargokit Rust FFI)
-    plugins = discover_flutter_plugins(proj)
+    # 5. Pre-compile xcassets (with GeneratedAssetSymbols.swift codegen), .xcstrings, .lproj, .storyboard, .xib (F54)
+    runner_dir = proj / "ios" / "Runner"
+    if not runner_dir.is_dir():
+        raise FlutterIosBuildError(f"Upstream Flutter ios/Runner directory not found: {runner_dir}")
+
     gen_dir = wd / "generated"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    res_stage = wd / "resources"
+    res_stage.mkdir(parents=True, exist_ok=True)
+    generated_asset_swift_files: list[Path] = []
+
+    for xcassets in sorted(p for p in runner_dir.rglob("*.xcassets") if p.is_dir()):
+        from src.xcassets_compiler import compile_xcassets
+
+        xc_res = compile_xcassets(xcassets, res_stage, platform="ios", codegen_dir=gen_dir)
+        gen_sw = str(xc_res.get("generated_swift_path") or "").strip()
+        if gen_sw and Path(gen_sw).is_file():
+            generated_asset_swift_files.append(Path(gen_sw).resolve())
+
+    for xcstrings in sorted(p for p in runner_dir.rglob("*.xcstrings") if p.is_file()):
+        from src.xcassets_compiler import compile_xcstrings
+
+        compile_xcstrings(xcstrings, res_stage)
+
+    for lproj in sorted(p for p in runner_dir.glob("*.lproj") if p.is_dir()):
+        dst_lproj = res_stage / lproj.name
+        dst_lproj.mkdir(parents=True, exist_ok=True)
+        for item in sorted(lproj.iterdir()):
+            if item.is_file() and item.suffix.lower() not in (".storyboard", ".xib"):
+                shutil.copy2(item, dst_lproj / item.name)
+
+    for ib_file in sorted(
+        p for p in runner_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".storyboard", ".xib")
+    ):
+        from src.apple_asset_compilers import compile_ib_asset
+
+        ib_out = (res_stage / ib_file.parent.name) if ib_file.parent.name.endswith(".lproj") else res_stage
+        ib_out.mkdir(parents=True, exist_ok=True)
+        compile_ib_asset(ib_file, ib_out, module_name=meta["app_name"], platform="ios")
+        if ib_out != res_stage:
+            # Also mirror compiled LaunchScreen/Main at top-level bundle root for UILaunchStoryboardName lookup
+            compile_ib_asset(ib_file, res_stage, module_name=meta["app_name"], platform="ios")
+
+    # 6. Discover & compile native plugins (SwiftPM 3.44+, .podspec ObjC + Swift, Cargokit Rust FFI)
+    plugins = discover_flutter_plugins(proj)
     _reg_h, reg_m = generate_plugin_registrant_m(plugins, gen_dir)
 
     obj_dir = wd / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
-    clang = _find_ios_clang(cxx=False)
-    clangxx = _find_ios_clang(cxx=True)
-    base_flags = _ios_clang_base_flags(clang, ios_sdk=ios_sdk, min_ios_version=min_ios_version)
+    swift_mod_dir = wd / "swift-modules"
+    swift_mod_dir.mkdir(parents=True, exist_ok=True)
+    base_flags = _ios_clang_base_flags(clang, ios_sdk=ios_sdk, min_ios_version=eff_min_ios)
+    cxx_base_flags = _ios_clang_base_flags(clangxx, ios_sdk=ios_sdk, min_ios_version=eff_min_ios)
 
     compiled_objs: list[Path] = []
-    force_load_libs: list[Path] = []
+    force_load_libs: list[Path] = list(native_assets_res.force_load_archives)
     plugin_frameworks: list[str] = ["UIKit", "Foundation", "CoreGraphics", "QuartzCore", "Metal"]
+    for na_fw in native_assets_res.embedded_frameworks:
+        if na_fw.stem not in plugin_frameworks:
+            plugin_frameworks.append(na_fw.stem)
     plugin_weak_frameworks: list[str] = []
     plugin_libraries: list[str] = []
     extra_fw_dirs: list[Path] = [flutter_slice.slice_dir, fw_stage]
-    extra_inc_dirs: list[Path] = [gen_dir]
-    embed_fw_paths: list[Path] = [flutter_slice.library_path, app_fw]
+    extra_inc_dirs: list[Path] = [gen_dir, swift_mod_dir]
+    embed_fw_paths: list[Path] = [
+        flutter_slice.library_path,
+        app_fw,
+        *native_assets_res.embedded_frameworks,
+    ]
+    plugin_module_names: set[str] = set()
+    has_swift_units = False
+    swiftc_bin: str | None = None
+
+    def _require_ios_swiftc() -> str:
+        nonlocal swiftc_bin
+        if swiftc_bin is not None:
+            return swiftc_bin
+        found = which_linux_tool("ios-arm64-swiftc") or shutil.which("ios-arm64-swiftc")
+        if not found and sys.platform == "darwin":
+            found = shutil.which("swiftc")
+        if not found:
+            raise FlutterIosBuildError(
+                "Project uses Swift sources (AppDelegate.swift / SwiftUI / Swift plugin) but 'ios-arm64-swiftc' is not on PATH. "
+                "Run actions/setup with enable-ios='true' and install-swift='true'."
+            )
+        swiftc_bin = found
+        return found
+
+    def _swiftc_target_flags(sw_exe: str) -> list[str]:
+        flags = ["-target", f"arm64-apple-ios{eff_min_ios}"]
+        if Path(sw_exe).stem == "swiftc" and ios_sdk is not None and ios_sdk.is_dir():
+            flags.extend(["-sdk", str(ios_sdk)])
+        return flags
 
     for plugin in plugins:
         if plugin.kind == "cargokit":
@@ -2841,7 +4312,7 @@ def build_flutter_ios(
                 output_dir=fw_stage,
                 bundle_id=f"{meta['bundle_id']}.{cargokit_fw_name}",
                 version=meta["short_version"],
-                min_ios_version=min_ios_version,
+                min_ios_version=eff_min_ios,
                 ios_sdk=ios_sdk,
                 clang_bin=clang,
             )
@@ -2869,14 +4340,17 @@ def build_flutter_ios(
                 extra_fw_dirs.append(vfw.parent)
                 embed_fw_paths.append(vfw)
 
-        for idx, src in enumerate(plugin.source_files):
-            if src.suffix.lower() == ".swift":
-                continue
-            compiler = clangxx if src.suffix.lower() in (".mm", ".cpp", ".cc", ".cxx") else clang
+        plugin_c_files = [s for s in plugin.source_files if s.suffix.lower() != ".swift"]
+        plugin_swift_files = [s for s in plugin.source_files if s.suffix.lower() == ".swift"]
+
+        for idx, src in enumerate(plugin_c_files):
+            is_cxx = src.suffix.lower() in (".mm", ".cpp", ".cc", ".cxx")
+            compiler = clangxx if is_cxx else clang
+            cflags = cxx_base_flags if is_cxx else base_flags
             out_o = obj_dir / f"plugin_{plugin.name}_{idx}_{src.stem}.o"
             c_cmd = [
                 compiler,
-                *base_flags,
+                *cflags,
                 "-fobjc-arc",
                 "-fmodules",
                 f"-F{flutter_slice.slice_dir}",
@@ -2889,6 +4363,53 @@ def build_flutter_ios(
             run_cmd(c_cmd)
             compiled_objs.append(out_o)
 
+        if plugin_swift_files:
+            sw_exe = _require_ios_swiftc()
+            has_swift_units = True
+            pmod = re.sub(r"[^A-Za-z0-9_]", "_", plugin.module_name or plugin.name)
+            plugin_module_names.add(pmod)
+            for auto_fw in _scan_swift_imported_frameworks(
+                plugin_swift_files, ios_sdk=ios_sdk, excluded_modules=plugin_module_names
+            ):
+                if auto_fw not in plugin_frameworks:
+                    plugin_frameworks.append(auto_fw)
+            pmod_o = obj_dir / f"plugin_swift_{pmod}.o"
+            pmod_swiftmod = swift_mod_dir / f"{pmod}.swiftmodule"
+            pmod_objc_hdr = swift_mod_dir / f"{pmod}-Swift.h"
+            pmod_cmd = [
+                sw_exe,
+                *_swiftc_target_flags(sw_exe),
+                "-parse-as-library",
+                "-whole-module-optimization",
+                "-module-name",
+                pmod,
+                "-emit-module",
+                "-emit-module-path",
+                str(pmod_swiftmod),
+                "-emit-objc-header",
+                "-emit-objc-header-path",
+                str(pmod_objc_hdr),
+                "-emit-object",
+                *[f"-F{d}" for d in dict.fromkeys(extra_fw_dirs)],
+                f"-I{swift_mod_dir}",
+                *[f"-I{d}" for d in plugin.include_dirs],
+                *[arg for inc_d in plugin.include_dirs for arg in ("-Xcc", f"-I{inc_d}")],
+                *[str(s) for s in plugin_swift_files],
+                "-o",
+                str(pmod_o),
+            ]
+            run_cmd(pmod_cmd)
+            compiled_objs.append(pmod_o)
+            # Emit Clang modulemap shim if GeneratedPluginRegistrant.m uses `@import <pmod>;`
+            pmod_map_dir = swift_mod_dir / pmod
+            pmod_map_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(pmod_objc_hdr, pmod_map_dir / f"{pmod}.h")
+            (pmod_map_dir / "module.modulemap").write_text(
+                f'module {pmod} {{\n  header "{pmod}.h"\n  export *\n}}\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+
     # Compile GeneratedPluginRegistrant.m
     reg_o = obj_dir / "GeneratedPluginRegistrant.o"
     run_cmd(
@@ -2898,7 +4419,7 @@ def build_flutter_ios(
             "-fobjc-arc",
             "-fmodules",
             f"-F{flutter_slice.slice_dir}",
-            *[f"-I{d}" for d in extra_inc_dirs],
+            *[f"-I{d}" for d in dict.fromkeys(extra_inc_dirs)],
             "-c",
             str(reg_m),
             "-o",
@@ -2907,29 +4428,31 @@ def build_flutter_ios(
     )
     compiled_objs.append(reg_o)
 
-    # 5. Cross-compile upstream ios/Runner/ sources
-    runner_dir = proj / "ios" / "Runner"
-    if not runner_dir.is_dir():
-        raise FlutterIosBuildError(f"Upstream Flutter ios/Runner directory not found: {runner_dir}")
+    # 7. Cross-compile upstream ios/Runner/**/* C/ObjC/SwiftUI hybrid host sources (F54)
+    runner_c_sources, runner_swift_sources, runner_inc_dirs = _discover_runner_sources_recursive(
+        proj, runner_dir
+    )
+    for r_inc in runner_inc_dirs:
+        if r_inc not in extra_inc_dirs:
+            extra_inc_dirs.append(r_inc)
+    if runner_swift_sources:
+        for gen_sw in generated_asset_swift_files:
+            if gen_sw not in runner_swift_sources:
+                runner_swift_sources.append(gen_sw)
 
-    runner_c_sources = sorted(
-        p for p in runner_dir.glob("*") if p.is_file() and p.suffix.lower() in (".m", ".mm", ".c", ".cpp")
-    )
-    runner_swift_sources = sorted(
-        p for p in runner_dir.glob("*.swift") if p.is_file()
-    )
     for idx, src in enumerate(runner_c_sources):
-        compiler = clangxx if src.suffix.lower() in (".mm", ".cpp") else clang
+        is_cxx = src.suffix.lower() in (".mm", ".cpp", ".cc", ".cxx")
+        compiler = clangxx if is_cxx else clang
+        cflags = cxx_base_flags if is_cxx else base_flags
         out_o = obj_dir / f"runner_{idx}_{src.stem}.o"
         run_cmd(
             [
                 compiler,
-                *base_flags,
+                *cflags,
                 "-fobjc-arc",
                 "-fmodules",
                 f"-F{flutter_slice.slice_dir}",
-                *[f"-I{d}" for d in extra_inc_dirs],
-                f"-I{runner_dir}",
+                *[f"-I{d}" for d in dict.fromkeys(extra_inc_dirs)],
                 "-c",
                 str(src),
                 "-o",
@@ -2939,21 +4462,33 @@ def build_flutter_ios(
         compiled_objs.append(out_o)
 
     if runner_swift_sources:
-        swiftc = which_linux_tool("ios-arm64-swiftc") or shutil.which("ios-arm64-swiftc")
-        if not swiftc:
-            raise FlutterIosBuildError(
-                "Runner uses Swift sources (AppDelegate.swift) but 'ios-arm64-swiftc' is not on PATH. "
-                "Run actions/setup with enable-ios='true' and install-swift='true'."
-            )
+        sw_exe = _require_ios_swiftc()
+        has_swift_units = True
+        for auto_fw in _scan_swift_imported_frameworks(
+            runner_swift_sources,
+            ios_sdk=ios_sdk,
+            excluded_modules=plugin_module_names | {meta["app_name"]},
+        ):
+            if auto_fw not in plugin_frameworks:
+                plugin_frameworks.append(auto_fw)
+
         swift_o = obj_dir / "runner_swift.o"
         bridging = runner_dir / "Runner-Bridging-Header.h"
+        if not bridging.is_file():
+            alt_bridging = next(iter(sorted(runner_dir.rglob("*-Bridging-Header.h"))), None)
+            if alt_bridging is not None:
+                bridging = alt_bridging
         sw_cmd = [
-            swiftc,
+            sw_exe,
+            *_swiftc_target_flags(sw_exe),
             "-parse-as-library",
             "-whole-module-optimization",
             "-module-name",
-            meta["app_name"],
-            f"-F{flutter_slice.slice_dir}",
+            re.sub(r"[^A-Za-z0-9_]", "_", meta["app_name"]) or "Runner",
+            *[f"-F{d}" for d in dict.fromkeys(extra_fw_dirs)],
+            *[f"-I{d}" for d in dict.fromkeys(extra_inc_dirs)],
+            *[arg for inc_d in dict.fromkeys(runner_inc_dirs) for arg in ("-Xcc", f"-I{inc_d}")],
+            "-Xcc",
             f"-I{gen_dir}",
             "-c",
             *[str(s) for s in runner_swift_sources],
@@ -2962,36 +4497,68 @@ def build_flutter_ios(
         ]
         if bridging.is_file():
             sw_cmd.extend(["-import-objc-header", str(bridging)])
+        log_info(
+            f"Compiling {len(runner_swift_sources)} iOS Swift/SwiftUI source file(s) (target=ios{eff_min_ios})..."
+        )
         run_cmd(sw_cmd)
         compiled_objs.append(swift_o)
 
-    # 6. Link Runner ARM64 Mach-O executable
+    # 8. Link Runner ARM64 Mach-O executable (via ios-arm64-swiftc when Swift/SwiftUI is active, else clang)
     runner_bin = wd / meta["app_name"]
-    link_cmd = [
-        clang,
-        *base_flags,
-        "-fobjc-arc",
-        "-Wl,-rpath,@executable_path/Frameworks",
-        *[f"-F{d}" for d in dict.fromkeys(extra_fw_dirs)],
-        *[str(o) for o in compiled_objs],
-        *[arg for lib in force_load_libs for arg in ("-Wl,-force_load", str(lib))],
-        "-framework",
-        "Flutter",
-        "-framework",
-        "App",
-        *[arg for fw in plugin_frameworks for arg in ("-framework", fw)],
-        *[arg for wfw in plugin_weak_frameworks for arg in ("-weak_framework", wfw)],
-        *[f"-l{lib}" for lib in plugin_libraries],
-        "-o",
-        str(runner_bin),
-    ]
+    dedup_fw_dirs = list(dict.fromkeys(extra_fw_dirs))
+    dedup_fws = [fw for fw in dict.fromkeys(plugin_frameworks) if fw not in ("Flutter", "App")]
+    dedup_weak_fws = [wfw for wfw in dict.fromkeys(plugin_weak_frameworks) if wfw not in dedup_fws]
+
+    if has_swift_units:
+        sw_exe = _require_ios_swiftc()
+        link_cmd = [
+            sw_exe,
+            *_swiftc_target_flags(sw_exe),
+            "-Xlinker",
+            "-rpath",
+            "-Xlinker",
+            "/usr/lib/swift",
+            "-Xlinker",
+            "-rpath",
+            "-Xlinker",
+            "@executable_path/Frameworks",
+            *[f"-F{d}" for d in dedup_fw_dirs],
+            *[str(o) for o in compiled_objs],
+            *[arg for lib in force_load_libs for arg in ("-Xlinker", "-force_load", "-Xlinker", str(lib))],
+            "-framework",
+            "Flutter",
+            "-framework",
+            "App",
+            *[arg for fw in dedup_fws for arg in ("-framework", fw)],
+            *[arg for wfw in dedup_weak_fws for arg in ("-Xlinker", "-weak_framework", "-Xlinker", wfw)],
+            *[f"-l{lib}" for lib in dict.fromkeys(plugin_libraries)],
+            "-o",
+            str(runner_bin),
+        ]
+    else:
+        link_cmd = [
+            clang,
+            *base_flags,
+            "-fobjc-arc",
+            "-Wl,-rpath,@executable_path/Frameworks",
+            *[f"-F{d}" for d in dedup_fw_dirs],
+            *[str(o) for o in compiled_objs],
+            *[arg for lib in force_load_libs for arg in ("-Wl,-force_load", str(lib))],
+            "-framework",
+            "Flutter",
+            "-framework",
+            "App",
+            *[arg for fw in dedup_fws for arg in ("-framework", fw)],
+            *[arg for wfw in dedup_weak_fws for arg in ("-weak_framework", wfw)],
+            *[f"-l{lib}" for lib in dict.fromkeys(plugin_libraries)],
+            "-o",
+            str(runner_bin),
+        ]
     run_cmd(link_cmd)
     ensure_executable([runner_bin])
     align_macho64_linkedit_stroff_file(runner_bin)
 
-    # 7. Prepare expanded Info.plist and compiled resources
-    res_stage = wd / "resources"
-    res_stage.mkdir(parents=True, exist_ok=True)
+    # 9. Prepare expanded Info.plist, PrivacyInfo.xcprivacy, entitlements, and package signed .ipa
     runner_plist_src = runner_dir / "Info.plist"
     expanded_plist_path = ""
     if runner_plist_src.is_file():
@@ -3009,40 +4576,34 @@ def build_flutter_ios(
         expanded["CFBundleIdentifier"] = meta["bundle_id"]
         expanded["CFBundleShortVersionString"] = meta["short_version"]
         expanded["CFBundleVersion"] = meta["version"]
-        expanded["MinimumOSVersion"] = min_ios_version
+        expanded["MinimumOSVersion"] = eff_min_ios
         expanded.setdefault("UILaunchScreen", {})
         dst_plist = wd / "Info.plist"
         dst_plist.write_bytes(plistlib.dumps(expanded, fmt=plistlib.FMT_XML, sort_keys=True))
         expanded_plist_path = str(dst_plist)
 
-    xcassets = runner_dir / "Assets.xcassets"
-    if xcassets.is_dir():
-        from src.xcassets_compiler import compile_xcassets
-
-        compile_xcassets(xcassets, res_stage, platform="ios")
-
-    for sb in sorted(runner_dir.rglob("*.storyboard")):
-        from src.apple_asset_compilers import compile_ib_asset
-
-        compile_ib_asset(sb, res_stage, module_name=meta["app_name"], platform="ios")
-
-    # 8. Package and sign .ipa via package_ios
     eff_icon = icon_path.strip()
     if not eff_icon:
         discovered_icon = discover_flutter_ios_icon(proj)
         if discovered_icon is not None:
             eff_icon = str(discovered_icon)
-    fw_list_str = "\n".join(str(p) for p in embed_fw_paths)
+
+    privacy_src = runner_dir / "PrivacyInfo.xcprivacy"
+    eff_privacy = str(privacy_src.resolve()) if privacy_src.is_file() else ""
+    eff_entitlements = entitlements_path.strip() or _discover_runner_entitlements(proj, runner_dir, mode)
+
+    fw_list_str = "\n".join(str(p) for p in dict.fromkeys(embed_fw_paths))
     pkg_res = package_ios(
         app_name=meta["app_name"],
         bundle_id=meta["bundle_id"],
         display_name=meta["display_name"],
         version=meta["version"],
         short_version=meta["short_version"],
-        min_ios_version=min_ios_version,
+        min_ios_version=eff_min_ios,
         arm64_binary=str(runner_bin),
         icon_path=eff_icon,
         info_plist_path=expanded_plist_path,
+        privacy_manifest_path=eff_privacy,
         resources_dir=str(res_stage),
         frameworks_dir=fw_list_str,
         strip_symbols=strip_symbols,
@@ -3053,7 +4614,7 @@ def build_flutter_ios(
         windows_cert_thumbprint=windows_cert_thumbprint,
         mobileprovision_file=mobileprovision_file,
         mobileprovision_base64=mobileprovision_base64,
-        entitlements_path=entitlements_path,
+        entitlements_path=eff_entitlements,
         output_dir=output_dir,
         ipa_out=ipa_out,
         check_linkage=check_linkage,
@@ -3071,6 +4632,7 @@ def build_flutter_ios(
         "app-framework-path": str(app_fw),
         "plugins-count": str(len(plugins)),
         "dart-plugins-count": str(len(registrant_res.plugins)),
+        "native-assets-count": str(len(native_assets_res.assets)),
     }
 
 
@@ -3085,6 +4647,7 @@ def _parse_multi_defines(raw: str) -> list[str]:
 
 def run() -> dict[str, Any]:
     """GitHub Action & `src.cli` entrypoint for `build-flutter-ios`."""
+    raw_repo = get_input("gen-snapshot-repo", "").strip()
     result = build_flutter_ios(
         project_dir=get_input("project-dir", "."),
         flutter_sdk=get_input("flutter-sdk", ""),
@@ -3098,7 +4661,7 @@ def run() -> dict[str, Any]:
         ios_gen_snapshot=get_input("ios-gen-snapshot", ""),
         gen_snapshot_url=get_input("gen-snapshot-url", ""),
         gen_snapshot_sha256=get_input("gen-snapshot-sha256", ""),
-        gen_snapshot_repo=get_input("gen-snapshot-repo", DEFAULT_GEN_SNAPSHOT_REPO),
+        gen_snapshot_repo=raw_repo if raw_repo else DEFAULT_GEN_SNAPSHOT_REPO,
         flutter_storage_base_url=get_input("flutter-storage-base-url", ""),
         tool_cache_dir=get_input("tool-cache-dir", ""),
         dart_defines=_parse_multi_defines(get_input("dart-defines", "")),
@@ -3115,6 +4678,8 @@ def run() -> dict[str, Any]:
         output_dir=get_input("output-dir", "dist-flutter-ios"),
         ipa_out=get_input("ipa-out", ""),
         check_linkage=get_bool_input("check-linkage", True),
+        enable_native_assets=get_bool_input("enable-native-assets", True),
+        auto_build_gen_snapshot=get_input("auto-build-gen-snapshot", "auto"),
     )
     for key, val in result.items():
         set_github_output(key, str(val))
@@ -3145,6 +4710,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dart-define", action="append", default=[])
     parser.add_argument("--no-tree-shake-icons", action="store_true")
     parser.add_argument("--no-strip", action="store_true")
+    parser.add_argument("--no-native-assets", action="store_true")
+    parser.add_argument("--auto-build-gen-snapshot", default="auto")
     parser.add_argument("--codesign-identity", default="adhoc")
     parser.add_argument("--p12-file", default="")
     parser.add_argument("--mobileprovision-file", default="")
@@ -3181,6 +4748,8 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=args.output_dir,
             ipa_out=args.ipa_out,
             check_linkage=not args.no_check_linkage,
+            enable_native_assets=not args.no_native_assets,
+            auto_build_gen_snapshot=args.auto_build_gen_snapshot,
         )
         print(json.dumps(res, indent=2))
         return 0

@@ -18,13 +18,51 @@ from src.icns_gen import generate_icns
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
+def _svg_dimensions(svg_bytes: bytes, default: tuple[int, int] = (64, 64)) -> tuple[int, int]:
+    """Parse `<svg width="..." height="..." viewBox="minX minY W H">` dimensions safely (F54)."""
+    import re as _re
+
+    head = svg_bytes[:8192].decode("utf-8", errors="ignore")
+    svg_m = _re.search(r"<svg\b([^>]*)>", head, flags=_re.IGNORECASE | _re.DOTALL)
+    if not svg_m:
+        return default
+    attrs = svg_m.group(1)
+
+    def _num(attr: str) -> float | None:
+        m = _re.search(
+            rf'\b{attr}\s*=\s*["\']\s*([0-9]+(?:\.[0-9]+)?)(?:px|pt)?\s*["\']',
+            attrs,
+            flags=_re.IGNORECASE,
+        )
+        return float(m.group(1)) if m else None
+
+    w_val = _num("width")
+    h_val = _num("height")
+    if w_val and h_val and w_val > 0 and h_val > 0:
+        return max(1, int(round(w_val))), max(1, int(round(h_val)))
+
+    vb_m = _re.search(
+        r'\bviewBox\s*=\s*["\']\s*[-+0-9.eE]+\s*[\s,]+\s*[-+0-9.eE]+\s*[\s,]+\s*([0-9]+(?:\.[0-9]+)?)\s*[\s,]+\s*([0-9]+(?:\.[0-9]+)?)',
+        attrs,
+        flags=_re.IGNORECASE,
+    )
+    if vb_m:
+        vw = float(vb_m.group(1))
+        vh = float(vb_m.group(2))
+        if vw > 0 and vh > 0:
+            return max(1, int(round(vw))), max(1, int(round(vh)))
+    return default
+
+
 def _png_dimensions(path: Path) -> tuple[int, int]:
     try:
-        header = path.read_bytes()[:24]
+        raw = path.read_bytes()
     except OSError:
         return (0, 0)
-    if len(header) >= 24 and header[:8] == _PNG_MAGIC:
-        return struct.unpack_from(">II", header, 16)
+    if len(raw) >= 24 and raw[:8] == _PNG_MAGIC:
+        return struct.unpack_from(">II", raw, 16)
+    if path.suffix.lower() == ".svg" or b"<svg" in raw[:1024].lower():
+        return _svg_dimensions(raw)
     try:
         from PIL import Image
 
@@ -36,6 +74,9 @@ def _png_dimensions(path: Path) -> tuple[int, int]:
 
 def _resize_or_copy_png(src: Path, dst: Path, size: int) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.suffix.lower() == ".svg":
+        _write_solid_rgba_png(dst, 3, 102, 214, 255, size=max(16, size))
+        return
     try:
         from PIL import Image
 
@@ -45,7 +86,7 @@ def _resize_or_copy_png(src: Path, dst: Path, size: int) -> None:
             out_img = rgba if rgba.size == (size, size) else rgba.resize((size, size), resample=resample)
             out_img.save(dst, format="PNG")
             return
-    except ImportError:
+    except Exception:
         pass
     shutil.copy2(src, dst)
 

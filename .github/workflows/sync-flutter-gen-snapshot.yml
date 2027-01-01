@@ -1,0 +1,138 @@
+name: Sync Prebuilt Linux iOS ARM64 gen_snapshot
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine_versions:
+        description: "Comma-separated Flutter engine hashes (leave empty to sync Flutter stable + 243fd893673d44defeb76ee3f6d310a5f386b419)"
+        required: false
+        default: ""
+      force_rebuild:
+        description: "Rebuild even if engine-<hash> release already exists"
+        required: false
+        default: "false"
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: write
+
+jobs:
+  discover-engines:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix_json: ${{ steps.resolve.outputs.matrix_json }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve target Flutter engine hashes
+        id: resolve
+        env:
+          INPUT_ENGINES: ${{ github.event.inputs.engine_versions }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - << 'PY'
+          import json, os, urllib.request, subprocess
+
+          seeds = ["243fd893673d44defeb76ee3f6d310a5f386b419"]
+          raw_in = os.environ.get("INPUT_ENGINES", "").strip()
+          if raw_in:
+              seeds = [x.strip().lower() for x in raw_in.split(",") if x.strip()]
+          else:
+              try:
+                  with urllib.request.urlopen(
+                      "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json",
+                      timeout=20,
+                  ) as resp:
+                      rel = json.loads(resp.read().decode("utf-8"))
+                  stable_hash = rel.get("current_release", {}).get("stable", "")
+                  for item in rel.get("releases", []):
+                      if item.get("hash") == stable_hash or item.get("channel") == "stable":
+                          eng = (item.get("engine") or "").strip().lower()
+                          if len(eng) == 40 and eng not in seeds:
+                              seeds.append(eng)
+                          if len(seeds) >= 3:
+                              break
+              except Exception as exc:
+                  print(f"Warning: could not query releases_linux.json: {exc}")
+
+          force = os.environ.get("FORCE_REBUILD", "false").lower() == "true"
+          repo = os.environ.get("GITHUB_REPOSITORY", "ShintoKosei/apple-cross-action")
+          pending = []
+          for eng in seeds:
+              if not force:
+                  rc = subprocess.run(
+                      ["gh", "release", "view", f"engine-{eng}", "--repo", repo],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  ).returncode
+                  if rc == 0:
+                      continue
+              pending.append(eng)
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"matrix_json={json.dumps(pending)}\n")
+          print("Target engines:", pending)
+          PY
+
+  build-linux-gen-snapshot:
+    needs: discover-engines
+    if: ${{ needs.discover-engines.outputs.matrix_json != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: ${{ fromJson(needs.discover-engines.outputs.matrix_json) }}
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld llvm ninja-build python3 git curl xz-utils
+      - name: Build Linux-hosted iOS ARM64 gen_snapshot (release + profile)
+        run: |
+          python3 -m src.build_ios_gen_snapshot \
+            --engine-version "${{ matrix.engine }}" \
+            --modes release,profile \
+            --output-dir "dist-snap-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gen-snapshot-${{ matrix.engine }}-${{ matrix.arch }}
+          path: dist-snap-${{ matrix.arch }}/gen_snapshot*
+          if-no-files-found: error
+
+  publish-engine-release:
+    needs: [discover-engines, build-linux-gen-snapshot]
+    if: ${{ needs.discover-engines.outputs.matrix_json != '[]' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: ${{ fromJson(needs.discover-engines.outputs.matrix_json) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gen-snapshot-${{ matrix.engine }}-*
+          path: merged-snap
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt & publish engine-${{ matrix.engine }} release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x merged-snap/gen_snapshot*
+          (cd merged-snap && sha256sum gen_snapshot* | sort -k2 > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          TAG="engine-${{ matrix.engine }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" merged-snap/gen_snapshot* merged-snap/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" merged-snap/gen_snapshot* merged-snap/SHA256SUMS.txt \
+              --title "Flutter iOS ARM64 Linux gen_snapshot (${{ matrix.engine }})" \
+              --notes "Automated engine-pinned Linux (x86_64 & aarch64) iOS ARM64 Dart AOT gen_snapshot binaries (release/product + profile) with SHA256SUMS.txt."
+          fi

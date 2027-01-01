@@ -1240,6 +1240,57 @@ fn inject_glkit_ios_views_stub(sdk_dir: &Path, llvm_sys: &str) -> std::io::Resul
     Ok(())
 }
 
+const IOS26_BACKGROUNDTASKS_CLASSES: &[&str] = &[
+    "BGContinuedProcessingTask",
+    "BGContinuedProcessingTaskRequest",
+];
+
+fn patch_ios_backgroundtasks_tbd(sdk_dir: &Path, llvm_sys: &str) -> std::io::Result<()> {
+    if llvm_sys != "ios" {
+        return Ok(());
+    }
+    let fw = sdk_dir.join("System/Library/Frameworks/BackgroundTasks.framework");
+    if !fw.is_dir() {
+        return Ok(());
+    }
+    for cand in [
+        fw.join("Versions/A/BackgroundTasks.tbd"),
+        fw.join("BackgroundTasks.tbd"),
+    ] {
+        if !cand.is_file()
+            || fs::symlink_metadata(&cand)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(txt) = read_text_lossy(&cand) else {
+            continue;
+        };
+        let to_add: Vec<&str> = IOS26_BACKGROUNDTASKS_CLASSES
+            .iter()
+            .copied()
+            .filter(|cls| !txt.contains(cls))
+            .collect();
+        if to_add.is_empty() {
+            continue;
+        }
+        if let Some(ridx) = txt.rfind("objc-classes:") {
+            if let Some(rel_b) = txt[ridx..].find('[') {
+                let bidx = ridx + rel_b + 1;
+                let mut patched = String::with_capacity(txt.len() + 96);
+                patched.push_str(&txt[..bidx]);
+                patched.push(' ');
+                patched.push_str(&to_add.join(", "));
+                patched.push(',');
+                patched.push_str(&txt[bidx..]);
+                write_lf_text(&cand, &patched)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn patch_uikit_uidevice_geometry_import(sdk_dir: &Path) -> std::io::Result<()> {
     for rel in [
         "System/Library/Frameworks/UIKit.framework/Headers/UIDevice.h",
@@ -2668,6 +2719,8 @@ fn synthesize_one_sdk(
                     let _ = inject_opengles_stub(sdk_dir, &index.opengles_tbd);
                 }
                 let _ = inject_glkit_ios_views_stub(sdk_dir, spec.llvm_sys);
+    let _ = patch_ios_backgroundtasks_tbd(sdk_dir, spec.llvm_sys);
+                let _ = patch_ios_backgroundtasks_tbd(sdk_dir, spec.llvm_sys);
                 let _ = patch_uikit_uidevice_geometry_import(sdk_dir);
                 let _ = fix_visionos_header_availability_and_tbds(sdk_dir, spec.llvm_sys, flat_mode);
                 let _ = enforce_f25_macos_only_framework_cleanup(sdk_dir, spec.llvm_sys);
@@ -2943,6 +2996,7 @@ pub fn run_synth_sdks(cfg: &SynthSdksConfig) -> Result<SynthSdksReport, String> 
             };
             let deploy = deploy_for_spec(cfg, spec);
             let os_ver = derive_os_version(&macos_ver_quick, spec.llvm_sys);
+            let _ = patch_ios_backgroundtasks_tbd(&sdk_dir, spec.llvm_sys);
             let canon = canonicalize_clean(&sdk_dir);
             sdks.insert(
                 spec.plat_name.to_string(),
@@ -3465,6 +3519,25 @@ mod tests {
         assert!(uikit_tbd_txt.contains("arm64-ios"), "UIKit.tbd not rewritten for iOS");
         assert!(!uikit_tbd_txt.contains('\r'));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn patch_ios_backgroundtasks_tbd_adds_ios26_continued_processing_classes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "apple-cross-bgtasks-tbd-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let sdk = tmp.join("iPhoneOS.sdk");
+        let fw = sdk.join("System/Library/Frameworks/BackgroundTasks.framework");
+        fs::create_dir_all(fw.join("Versions/A")).unwrap();
+        let sample_tbd = "--- !tapi-tbd\ntbd-version:     4\ntargets:         [ arm64-ios, arm64-ios-simulator ]\ninstall-name:    '/System/Library/Frameworks/BackgroundTasks.framework/BackgroundTasks'\nexports:\n  - targets:         [ arm64-ios, arm64-ios-simulator ]\n    symbols:         [ _BGTaskSchedulerErrorDomain ]\n    objc-classes:    [ BGAppRefreshTask, BGProcessingTask, BGTask, BGTaskRequest, BGTaskScheduler ]\n...\n";
+        fs::write(fw.join("BackgroundTasks.tbd"), sample_tbd).unwrap();
+        patch_ios_backgroundtasks_tbd(&sdk, "ios").unwrap();
+        let out = fs::read_to_string(fw.join("BackgroundTasks.tbd")).unwrap();
+        assert!(out.contains("BGContinuedProcessingTask,"));
+        assert!(out.contains("BGContinuedProcessingTaskRequest,"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

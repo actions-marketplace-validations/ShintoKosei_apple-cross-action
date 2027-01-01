@@ -63,6 +63,18 @@ def generate_icns(
         shutil.copy2(src, dst)
         return dst
 
+    if tuple(slots) == ICNS_PNG_SLOTS and src.suffix.lower() == ".png":
+        try:
+            from src.rust_core import invoke_rust_core_json
+            rep = invoke_rust_core_json(
+                ["icon-gen", "--mode", "icns", "--input", str(src), "--output", str(dst)],
+                timeout=30,
+            )
+            if isinstance(rep, dict) and rep.get("ok") and dst.is_file():
+                return dst
+        except Exception:
+            pass
+
     try:
         from PIL import Image
     except ImportError:

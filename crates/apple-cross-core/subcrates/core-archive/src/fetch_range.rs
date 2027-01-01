@@ -290,11 +290,11 @@ fn fetch_bytes_via_curl(url: &str, range: Option<(u64, u64)>) -> Result<HttpResp
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_hdr = std::env::temp_dir().join(format!(
+    let tmp_hdr = core_macho::constants::safe_temp_dir().join(format!(
         "apple-cross-curl-hdr-{}-{stamp}.txt",
         safe_process_id()
     ));
-    let tmp_body = std::env::temp_dir().join(format!(
+    let tmp_body = core_macho::constants::safe_temp_dir().join(format!(
         "apple-cross-curl-body-{}-{stamp}.bin",
         safe_process_id()
     ));

@@ -117,6 +117,12 @@ def get_host_arch() -> str:
         return "x86_64"
     if raw in ("aarch64", "arm64", "armv8l", "armv8"):
         return "aarch64"
+    if raw in ("loongarch64", "la64"):
+        return "loongarch64"
+    if raw in ("riscv64", "riscv64gc", "rv64"):
+        return "riscv64"
+    if raw in ("armv7l", "armv7", "armhf"):
+        return "armv7"
     return raw
 
 
@@ -271,7 +277,7 @@ def find_wasi_runtime(environ: Mapping[str, str] | None = None) -> str | None:
         return explicit
 
     search_path = env.get("PATH", "")
-    for name in ("wasmtime", "iwasm"):
+    for name in ("wasmtime", "iwasm", "wasmer"):
         if os.name == "nt":
             found = shutil.which(f"{name}.exe", path=search_path) or shutil.which(name, path=search_path)
         else:

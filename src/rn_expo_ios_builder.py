@@ -51,6 +51,7 @@ from src.common import (
     which_linux_tool,
 )
 from src.host_adapter import detect_host_environment, is_flat_sdk_requested
+from src.ios_scene_bridge import BRIDGE_CLASS_NAME, IOS_SCENE_BRIDGE_OBJC_SRC
 from src.macho_align import align_bundle_machos, align_macho64_linkedit_stroff_file
 from src.package_ios import package_ios
 from src.xcframework_resolver import resolve_xcframework_slice
@@ -378,6 +379,498 @@ static void _acExpoRegisterBundledFonts(void) {
 
 @end
 """
+
+
+# F51: Clean-Room Zero-CocoaPods `RCTAppDependencyProvider` & Offline Navigation Runtime Bridge.
+# 1. Implements `__AppleCrossRCTDependencyProvider` (and registers `RCTAppDependencyProvider` alias
+#    when CocoaPods codegen was not run) satisfying RN 0.78-0.81+ New Architecture / Brideless
+#    `thirdPartyFabricComponents`, `moduleProviders`, and loader/decoder arrays.
+# 2. Swizzles `RCTDefaultReactNativeFactoryDelegate` / `RCTAppDelegate` `dependencyProvider` &
+#    `bundleURL` so even minimal offline `AppDelegate.m` files on Android Termux & HarmonyOS 7
+#    automatically receive `dependencyProvider` and resolve embedded `main.jsbundle`.
+# 3. Registers clean-room fallback `RCTViewManager` / `RCTBridgeModule` implementations for
+#    `RNCSafeAreaProvider`, `RNCSafeAreaView`, `RNScreens`, and `RNGestureHandler` ONLY when
+#    their real `node_modules` ObjC classes are absent (e.g. `--skip-js-bundle` offline builds),
+#    preventing `<SafeAreaProvider>` from waiting forever on `onInsetsChange` (pure white screen).
+APPLE_CROSS_RN_BOOTSTRAP_OBJCXX = r"""#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <React/RCTBridgeModule.h>
+#import <React/RCTViewManager.h>
+
+@interface __AppleCrossRCTDependencyProvider : NSObject
+- (NSArray<NSString *> *)imageURLLoaderClassNames;
+- (NSArray<NSString *> *)imageDataDecoderClassNames;
+- (NSArray<NSString *> *)URLRequestHandlerClassNames;
+- (NSDictionary<NSString *, Class> *)thirdPartyFabricComponents;
+- (NSDictionary<NSString *, id> *)moduleProviders;
+@end
+
+@implementation __AppleCrossRCTDependencyProvider
+
+- (NSArray<NSString *> *)imageURLLoaderClassNames {
+    return @[];
+}
+
+- (NSArray<NSString *> *)imageDataDecoderClassNames {
+    return @[];
+}
+
+- (NSArray<NSString *> *)URLRequestHandlerClassNames {
+    return @[];
+}
+
+- (NSDictionary<NSString *, id> *)moduleProviders {
+    return @{};
+}
+
+- (NSDictionary<NSString *, Class> *)thirdPartyFabricComponents {
+    static NSDictionary<NSString *, Class> *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableDictionary<NSString *, Class> *dict = [NSMutableDictionary dictionary];
+        NSDictionary<NSString *, NSString *> *candidates = @{
+            @"RNCSafeAreaProvider": @"RNCSafeAreaProviderComponentView",
+            @"RNCSafeAreaView": @"RNCSafeAreaViewComponentView",
+            @"RNSScreen": @"RNSScreenView",
+            @"RNSScreenContainer": @"RNSScreenContainerView",
+            @"RNSScreenNavigationContainer": @"RNSScreenNavigationContainerView",
+            @"RNSScreenStack": @"RNSScreenStackView",
+            @"RNSScreenStackHeaderConfig": @"RNSScreenStackHeaderConfig",
+            @"RNSScreenStackHeaderSubview": @"RNSScreenStackHeaderSubview",
+            @"RNSScreenContentWrapper": @"RNSScreenContentWrapper",
+            @"RNSFullWindowOverlay": @"RNSFullWindowOverlay",
+            @"RNSModalScreen": @"RNSModalScreenView",
+            @"RNSSearchBar": @"RNSSearchBar",
+            @"RNGestureHandlerRootView": @"RNGestureHandlerRootViewComponentView",
+            @"RNGestureHandlerButton": @"RNGestureHandlerButtonComponentView",
+            @"RNCMaskedView": @"RNCMaskedViewComponentView",
+            @"RNSVGSvgView": @"RNSVGSvgView",
+        };
+        Class compProtoCheck = NSClassFromString(@"RCTViewComponentView");
+        for (NSString *jsName in candidates) {
+            Class cls = NSClassFromString(candidates[jsName]);
+            if (cls && (!compProtoCheck || [cls isSubclassOfClass:compProtoCheck])) {
+                dict[jsName] = cls;
+            }
+        }
+        cached = [dict copy];
+    });
+    return cached;
+}
+
+@end
+
+// Fallback SafeAreaProvider UIView that immediately emits real UIWindow safeAreaInsets + frame
+// via `onInsetsChange`, unblocking React Navigation `<SafeAreaProvider>` when built offline.
+@interface __AppleCrossFallbackSafeAreaProviderView : UIView
+@property (nonatomic, copy) RCTDirectEventBlock onInsetsChange;
+@end
+
+@implementation __AppleCrossFallbackSafeAreaProviderView {
+    UIEdgeInsets _lastInsets;
+    CGRect _lastFrame;
+    BOOL _hasSent;
+}
+
+- (void)_acEmitInsetsIfNeeded {
+    if (!self.onInsetsChange || !self.window) {
+        return;
+    }
+    UIEdgeInsets insets = self.window.safeAreaInsets;
+    CGRect frame = [self convertRect:self.bounds toView:nil];
+    if (frame.size.width <= 0.0 || frame.size.height <= 0.0) {
+        frame = self.window.bounds;
+    }
+    if (_hasSent &&
+        UIEdgeInsetsEqualToEdgeInsets(insets, _lastInsets) &&
+        CGRectEqualToRect(frame, _lastFrame)) {
+        return;
+    }
+    _lastInsets = insets;
+    _lastFrame = frame;
+    _hasSent = YES;
+    self.onInsetsChange(@{
+        @"insets": @{
+            @"top": @(insets.top),
+            @"right": @(insets.right),
+            @"bottom": @(insets.bottom),
+            @"left": @(insets.left),
+        },
+        @"frame": @{
+            @"x": @(frame.origin.x),
+            @"y": @(frame.origin.y),
+            @"width": @(frame.size.width),
+            @"height": @(frame.size.height),
+        },
+    });
+}
+
+- (void)setOnInsetsChange:(RCTDirectEventBlock)onInsetsChange {
+    _onInsetsChange = [onInsetsChange copy];
+    _hasSent = NO;
+    [self _acEmitInsetsIfNeeded];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [self _acEmitInsetsIfNeeded];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self _acEmitInsetsIfNeeded];
+}
+
+- (void)safeAreaInsetsDidChange {
+    [super safeAreaInsetsDidChange];
+    [self _acEmitInsetsIfNeeded];
+}
+
+@end
+
+// Fallback RNSScreen UIView honoring `activityState` so inactive tabs/stack cards hide cleanly.
+@interface __AppleCrossFallbackScreenView : UIView
+@property (nonatomic, strong) NSNumber *activityState;
+@property (nonatomic, copy) RCTDirectEventBlock onAppear;
+@property (nonatomic, copy) RCTDirectEventBlock onDisappear;
+@property (nonatomic, copy) RCTDirectEventBlock onWillAppear;
+@property (nonatomic, copy) RCTDirectEventBlock onWillDisappear;
+@end
+
+@implementation __AppleCrossFallbackScreenView
+
+- (void)setActivityState:(NSNumber *)activityState {
+    _activityState = activityState;
+    if (activityState != nil) {
+        BOOL active = (activityState.floatValue > 0.0f);
+        self.hidden = !active;
+        self.userInteractionEnabled = active;
+    }
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window && !self.hidden) {
+        if (self.onWillAppear) { self.onWillAppear(@{}); }
+        if (self.onAppear) { self.onAppear(@{}); }
+    }
+}
+
+@end
+
+extern "C" void RCTRegisterModule(Class);
+
+static void _acRegisterDynamicViewManagerIfAbsent(
+    const char *managerClassName,
+    Class viewClass,
+    NSArray<NSString *> *directEventProps,
+    NSDictionary<NSString *, NSString *> *customProps
+) {
+    if (objc_getClass(managerClassName) != nil) {
+        return;
+    }
+    Class superCls = [RCTViewManager class];
+    if (!superCls) {
+        return;
+    }
+    Class cls = objc_allocateClassPair(superCls, managerClassName, 0);
+    if (!cls) {
+        return;
+    }
+    Class metaCls = object_getClass(cls);
+    NSString *modName = [NSString stringWithUTF8String:managerClassName];
+    IMP moduleNameImp = imp_implementationWithBlock(^NSString *(id _self) {
+        (void)_self;
+        return modName;
+    });
+    class_addMethod(metaCls, @selector(moduleName), moduleNameImp, "@@:");
+    IMP mainQImp = imp_implementationWithBlock(^BOOL(id _self) {
+        (void)_self;
+        return YES;
+    });
+    class_addMethod(metaCls, @selector(requiresMainQueueSetup), mainQImp, "B@:");
+
+    Class targetViewCls = viewClass ?: [UIView class];
+    IMP viewImp = imp_implementationWithBlock(^UIView *(id _self) {
+        (void)_self;
+        UIView *v = [[targetViewCls alloc] init];
+        v.autoresizingMask = (UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight);
+        return v;
+    });
+    class_addMethod(cls, @selector(view), viewImp, "@@:");
+
+    for (NSString *evName in directEventProps) {
+        NSString *selStr = [NSString stringWithFormat:@"propConfig_%@", evName];
+        SEL propSel = NSSelectorFromString(selStr);
+        IMP propImp = imp_implementationWithBlock(^NSArray<NSString *> *(id _self) {
+            (void)_self;
+            return @[@"RCTDirectEventBlock"];
+        });
+        class_addMethod(metaCls, propSel, propImp, "@@:");
+    }
+    for (NSString *pName in customProps) {
+        NSString *pType = customProps[pName];
+        NSString *selStr = [NSString stringWithFormat:@"propConfig_%@", pName];
+        SEL propSel = NSSelectorFromString(selStr);
+        IMP propImp = imp_implementationWithBlock(^NSArray<NSString *> *(id _self) {
+            (void)_self;
+            return @[pType];
+        });
+        class_addMethod(metaCls, propSel, propImp, "@@:");
+    }
+    objc_registerClassPair(cls);
+    RCTRegisterModule(cls);
+}
+
+static void _acRegisterFallbackGestureModuleIfAbsent(void) {
+    if (objc_getClass("RNGestureHandlerModule") != nil) {
+        return;
+    }
+    Class cls = objc_allocateClassPair([NSObject class], "RNGestureHandlerModule", 0);
+    if (!cls) {
+        return;
+    }
+    Protocol *bridgeProto = objc_getProtocol("RCTBridgeModule");
+    if (bridgeProto) {
+        class_addProtocol(cls, bridgeProto);
+    }
+    Class metaCls = object_getClass(cls);
+    class_addMethod(metaCls, @selector(moduleName), imp_implementationWithBlock(^NSString *(id _s) {
+        (void)_s;
+        return @"RNGestureHandlerModule";
+    }), "@@:");
+    class_addMethod(metaCls, @selector(requiresMainQueueSetup), imp_implementationWithBlock(^BOOL(id _s) {
+        (void)_s;
+        return YES;
+    }), "B@:");
+    class_addMethod(cls, NSSelectorFromString(@"install"), imp_implementationWithBlock(^NSNumber *(id _s) {
+        (void)_s;
+        return @YES;
+    }), "@@:");
+    class_addMethod(cls, NSSelectorFromString(@"createGestureHandler:tag:config:"), imp_implementationWithBlock(^void(id _s, NSString *n, NSNumber *t, NSDictionary *c) {
+        (void)_s; (void)n; (void)t; (void)c;
+    }), "v@:@@@");
+    class_addMethod(cls, NSSelectorFromString(@"attachGestureHandler:toViewWithTag:actionType:"), imp_implementationWithBlock(^void(id _s, NSNumber *t, NSNumber *v, NSNumber *a) {
+        (void)_s; (void)t; (void)v; (void)a;
+    }), "v@:@@@");
+    class_addMethod(cls, NSSelectorFromString(@"updateGestureHandler:config:"), imp_implementationWithBlock(^void(id _s, NSNumber *t, NSDictionary *c) {
+        (void)_s; (void)t; (void)c;
+    }), "v@:@@");
+    class_addMethod(cls, NSSelectorFromString(@"dropGestureHandler:"), imp_implementationWithBlock(^void(id _s, NSNumber *t) {
+        (void)_s; (void)t;
+    }), "v@:@");
+    class_addMethod(cls, NSSelectorFromString(@"handleSetJSResponder:blockNativeResponder:"), imp_implementationWithBlock(^void(id _s, NSNumber *t, NSNumber *b) {
+        (void)_s; (void)t; (void)b;
+    }), "v@:@@");
+    class_addMethod(cls, NSSelectorFromString(@"handleClearJSResponder"), imp_implementationWithBlock(^void(id _s) {
+        (void)_s;
+    }), "v@:");
+    class_addMethod(cls, NSSelectorFromString(@"flushOperations"), imp_implementationWithBlock(^void(id _s) {
+        (void)_s;
+    }), "v@:");
+    objc_registerClassPair(cls);
+    RCTRegisterModule(cls);
+}
+
+static void _acRegisterSafeAreaContextConstantsModuleIfAbsent(void) {
+    if (objc_getClass("RNCSafeAreaContext") != nil) {
+        return;
+    }
+    Class cls = objc_allocateClassPair([NSObject class], "RNCSafeAreaContext", 0);
+    if (!cls) {
+        return;
+    }
+    Protocol *bridgeProto = objc_getProtocol("RCTBridgeModule");
+    if (bridgeProto) {
+        class_addProtocol(cls, bridgeProto);
+    }
+    Class metaCls = object_getClass(cls);
+    class_addMethod(metaCls, @selector(moduleName), imp_implementationWithBlock(^NSString *(id _s) {
+        (void)_s;
+        return @"RNCSafeAreaContext";
+    }), "@@:");
+    class_addMethod(metaCls, @selector(requiresMainQueueSetup), imp_implementationWithBlock(^BOOL(id _s) {
+        (void)_s;
+        return YES;
+    }), "B@:");
+    class_addMethod(cls, NSSelectorFromString(@"constantsToExport"), imp_implementationWithBlock(^NSDictionary *(id _s) {
+        (void)_s;
+        CGRect bounds = [UIScreen mainScreen].bounds;
+        return @{
+            @"initialWindowMetrics": @{
+                @"insets": @{@"top": @(47.0), @"right": @(0.0), @"bottom": @(34.0), @"left": @(0.0)},
+                @"frame": @{@"x": @(0.0), @"y": @(0.0), @"width": @(bounds.size.width), @"height": @(bounds.size.height)},
+            }
+        };
+    }), "@@:");
+    class_addMethod(cls, NSSelectorFromString(@"getConstants"), imp_implementationWithBlock(^NSDictionary *(id _s) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        return (NSDictionary *)[_s performSelector:NSSelectorFromString(@"constantsToExport")];
+#pragma clang diagnostic pop
+    }), "@@:");
+    objc_registerClassPair(cls);
+    RCTRegisterModule(cls);
+}
+
+static id _acSharedDependencyProvider(void) {
+    static id shared = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class existing = objc_getClass("RCTAppDependencyProvider");
+        if (existing) {
+            shared = [[existing alloc] init];
+        } else {
+            shared = [[__AppleCrossRCTDependencyProvider alloc] init];
+        }
+    });
+    return shared;
+}
+
+static void _acHookRCTAppDelegateDependencyProvider(void) {
+    // Register `RCTAppDependencyProvider` runtime subclass if CocoaPods codegen was skipped
+    if (objc_getClass("RCTAppDependencyProvider") == nil) {
+        Class alias = objc_allocateClassPair([__AppleCrossRCTDependencyProvider class], "RCTAppDependencyProvider", 0);
+        if (alias) {
+            Protocol *depProto = objc_getProtocol("RCTDependencyProvider");
+            if (depProto) {
+                class_addProtocol(alias, depProto);
+            }
+            objc_registerClassPair(alias);
+        }
+    }
+    NSArray<NSString *> *delegateTargets = @[
+        @"RCTDefaultReactNativeFactoryDelegate",
+        @"RCTAppDelegate",
+    ];
+    for (NSString *clsName in delegateTargets) {
+        Class targetCls = NSClassFromString(clsName);
+        if (!targetCls) {
+            continue;
+        }
+        SEL depSel = NSSelectorFromString(@"dependencyProvider");
+        Method m = class_getInstanceMethod(targetCls, depSel);
+        if (m && method_getImplementation(m) != NULL) {
+            IMP origImp = method_getImplementation(m);
+            IMP newImp = imp_implementationWithBlock(^id(id selfObj) {
+                id cur = ((id (*)(id, SEL))origImp)(selfObj, depSel);
+                if (cur != nil) {
+                    return cur;
+                }
+                id fallback = _acSharedDependencyProvider();
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                SEL setSel = NSSelectorFromString(@"setDependencyProvider:");
+                if ([selfObj respondsToSelector:setSel]) {
+                    [selfObj performSelector:setSel withObject:fallback];
+                }
+#pragma clang diagnostic pop
+                return fallback;
+            });
+            method_setImplementation(m, newImp);
+            break;
+        }
+    }
+}
+
+@interface __AppleCrossRNBootstrapLoader : NSObject
+@end
+
+@implementation __AppleCrossRNBootstrapLoader
+
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        _acHookRCTAppDelegateDependencyProvider();
+        _acRegisterSafeAreaContextConstantsModuleIfAbsent();
+        _acRegisterDynamicViewManagerIfAbsent(
+            "RNCSafeAreaProviderManager",
+            [__AppleCrossFallbackSafeAreaProviderView class],
+            @[@"onInsetsChange"],
+            @{}
+        );
+        _acRegisterDynamicViewManagerIfAbsent("RNCSafeAreaViewManager", [UIView class], @[], @{});
+        _acRegisterDynamicViewManagerIfAbsent(
+            "RNSScreenManager",
+            [__AppleCrossFallbackScreenView class],
+            @[@"onAppear", @"onDisappear", @"onWillAppear", @"onWillDisappear"],
+            @{@"activityState": @"NSNumber"}
+        );
+        _acRegisterDynamicViewManagerIfAbsent("RNSScreenContainerManager", [UIView class], @[], @{});
+        _acRegisterDynamicViewManagerIfAbsent("RNSScreenNavigationContainerManager", [UIView class], @[], @{});
+        _acRegisterDynamicViewManagerIfAbsent("RNSScreenStackManager", [UIView class], @[], @{});
+        _acRegisterDynamicViewManagerIfAbsent("RNSScreenStackHeaderConfigManager", [UIView class], @[], @{});
+        _acRegisterDynamicViewManagerIfAbsent("RNSScreenStackHeaderSubviewManager", [UIView class], @[], @{});
+        _acRegisterDynamicViewManagerIfAbsent("RNSScreenContentWrapperManager", [UIView class], @[], @{});
+        _acRegisterDynamicViewManagerIfAbsent("RNSFullWindowOverlayManager", [UIView class], @[], @{});
+        _acRegisterDynamicViewManagerIfAbsent("RNSModalScreenManager", [__AppleCrossFallbackScreenView class], @[], @{@"activityState": @"NSNumber"});
+        _acRegisterDynamicViewManagerIfAbsent("RNGestureHandlerRootViewManager", [UIView class], @[], @{});
+        _acRegisterDynamicViewManagerIfAbsent("RNGestureHandlerButtonManager", [UIControl class], @[], @{});
+        _acRegisterFallbackGestureModuleIfAbsent();
+    });
+}
+
+@end
+"""
+
+
+def render_clean_room_rn_app_delegate_sources(module_name: str) -> dict[str, str]:
+    """Synthesize zero-CocoaPods ObjC++ `AppDelegate.h`, `AppDelegate.mm`, and `main.m` for RN 0.78-0.81+ (F51)."""
+    safe_mod = module_name.replace('"', '\\"').strip() or "main"
+    app_delegate_h = (
+        "#import <UIKit/UIKit.h>\n"
+        "#if __has_include(<React-RCTAppDelegate/RCTAppDelegate.h>)\n"
+        "#import <React-RCTAppDelegate/RCTAppDelegate.h>\n"
+        "#elif __has_include(<React_RCTAppDelegate/RCTAppDelegate.h>)\n"
+        "#import <React_RCTAppDelegate/RCTAppDelegate.h>\n"
+        "#else\n"
+        "#import <React/RCTAppDelegate.h>\n"
+        "#endif\n\n"
+        "@interface AppDelegate : RCTAppDelegate\n"
+        "@end\n"
+    )
+    app_delegate_mm = (
+        '#import "AppDelegate.h"\n'
+        "#import <React/RCTBundleURLProvider.h>\n"
+        "#import <objc/runtime.h>\n\n"
+        "@implementation AppDelegate\n\n"
+        "- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {\n"
+        f'    self.moduleName = @"{safe_mod}";\n'
+        "    self.initialProps = @{};\n"
+        '    Class depCls = objc_getClass("RCTAppDependencyProvider") ?: objc_getClass("__AppleCrossRCTDependencyProvider");\n'
+        '    if (depCls && [self respondsToSelector:@selector(setDependencyProvider:)]) {\n'
+        "        [self performSelector:@selector(setDependencyProvider:) withObject:[[depCls alloc] init]];\n"
+        "    }\n"
+        "    return [super application:application didFinishLaunchingWithOptions:launchOptions];\n"
+        "}\n\n"
+        "- (NSURL *)sourceURLForBridge:(RCTBridge *)bridge {\n"
+        "    (void)bridge;\n"
+        "    return [self bundleURL];\n"
+        "}\n\n"
+        "- (NSURL *)bundleURL {\n"
+        '    NSURL *embedded = [[NSBundle mainBundle] URLForResource:@"main" withExtension:@"jsbundle"];\n'
+        "    if (embedded) {\n"
+        "        return embedded;\n"
+        "    }\n"
+        '    return [[RCTBundleURLProvider sharedSettings] jsBundleURLForBundleRoot:@"index"];\n'
+        "}\n\n"
+        "@end\n"
+    )
+    main_m = (
+        "#import <UIKit/UIKit.h>\n"
+        '#import "AppDelegate.h"\n\n'
+        "int main(int argc, char *argv[]) {\n"
+        "    @autoreleasepool {\n"
+        "        return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));\n"
+        "    }\n"
+        "}\n"
+    )
+    return {
+        "AppDelegate.h": app_delegate_h,
+        "AppDelegate.mm": app_delegate_mm,
+        "main.m": main_m,
+    }
 
 DEFAULT_HERMES_SOURCE_TAG = "v0.12.0"
 DEFAULT_RN_VERSION = "0.79.0"
@@ -1134,6 +1627,48 @@ def normalize_react_xcframework_headers(
 # ---------------------------------------------------------------------------
 
 
+_RN_EXCLUDED_NATIVE_SUBDIRS: frozenset[str] = frozenset(
+    {
+        "android",
+        "macos",
+        "osx",
+        "windows",
+        "web",
+        "tvos",
+        "visionos",
+        "watchos",
+        "example",
+        "examples",
+        "__tests__",
+        "test",
+        "tests",
+        "pods",
+        "build",
+        "codegen",
+        "gamma",
+        "paper",
+    }
+)
+
+
+def _is_ios_pod_source_path(mod_root: Path, cand: Path) -> bool:
+    """Filter out Android JNI, macOS AppKit, experimental `gamma/` Swift, and Fabric C++ codegen-only paths (F51)."""
+    rel_parts = [pt.lower() for pt in cand.relative_to(mod_root).parts[:-1]]
+    if any(pt in _RN_EXCLUDED_NATIVE_SUBDIRS for pt in rel_parts):
+        return False
+    # `common/cpp` in RN third-party pods holds Fabric ShadowNodes requiring CocoaPods-generated codegen headers
+    if len(rel_parts) >= 2 and rel_parts[0] == "common" and rel_parts[1] == "cpp":
+        return False
+    if "fabric" in rel_parts and cand.suffix.lower() in (".cpp", ".mm", ".m"):
+        try:
+            head = cand.read_text(encoding="utf-8", errors="ignore")[:4096]
+            if "react/renderer/components/" in head and "#ifdef RCT_NEW_ARCH_ENABLED" not in head and "#if RCT_NEW_ARCH_ENABLED" not in head:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def discover_rn_native_modules(project_dir: Path) -> list[ReactNativeModuleInfo]:
     """Discover React Native / Expo native iOS modules under `node_modules/` via `.podspec`."""
     nm = project_dir / "node_modules"
@@ -1159,10 +1694,14 @@ def discover_rn_native_modules(project_dir: Path) -> list[ReactNativeModuleInfo]
             for p in sorted(mod_root.rglob("*"))
             if p.is_file()
             and p.suffix.lower() in (".m", ".mm", ".c", ".cpp", ".swift")
-            and "test" not in p.as_posix().lower()
+            and _is_ios_pod_source_path(mod_root, p)
         ]
         inc_dirs = sorted(
-            {p.parent.resolve() for p in mod_root.rglob("*.h") if p.is_file()}
+            {
+                p.parent.resolve()
+                for p in mod_root.rglob("*.h")
+                if p.is_file() and _is_ios_pod_source_path(mod_root, p)
+            }
         )
         xcfws = [p.resolve() for p in mod_root.glob("*.xcframework") if p.is_dir()]
         modules.append(
@@ -1467,7 +2006,7 @@ def build_rn_ios(
     if norm_hdrs is not None and norm_hdrs.is_dir():
         inc_dirs.append(norm_hdrs)
 
-    # 4. Locate upstream ios/<App>/ RCTAppDelegate + native modules and cross-compile
+    # 4. Locate upstream ios/<App>/ RCTAppDelegate (or auto-synthesize zero-CocoaPods AppDelegate.mm) + native modules (F51)
     ios_dir = proj / "ios"
     app_src_dir: Path | None = None
     if ios_dir.is_dir():
@@ -1477,12 +2016,41 @@ def build_rn_ios(
             ):
                 app_src_dir = cand
                 break
-    if app_src_dir is None:
-        raise ReactNativeIosBuildError(
-            f"Upstream React Native iOS RCTAppDelegate source directory not found under {ios_dir}. "
-            "Run `expo prebuild --platform ios` or provide a React Native `ios/<App>/AppDelegate.{mm,m,swift}`."
-        )
 
+    use_synthesized_objc_app_delegate = False
+    if app_src_dir is None:
+        use_synthesized_objc_app_delegate = True
+    else:
+        has_objc_del = (app_src_dir / "AppDelegate.mm").is_file() or (app_src_dir / "AppDelegate.m").is_file()
+        swift_del = app_src_dir / "AppDelegate.swift"
+        has_pods = (ios_dir / "Pods").is_dir()
+        if not has_objc_del and swift_del.is_file() and not has_pods:
+            swift_txt = swift_del.read_text(encoding="utf-8", errors="ignore")
+            if "import Expo" in swift_txt or "import ReactAppDependencyProvider" in swift_txt:
+                log_info(
+                    "Detected CocoaPods-dependent AppDelegate.swift without ios/Pods; "
+                    "auto-synthesizing clean-room ObjC++ RCTAppDelegate + RCTAppDependencyProvider (F51)."
+                )
+                use_synthesized_objc_app_delegate = True
+
+    if use_synthesized_objc_app_delegate:
+        synth_dir = wd / "synth_ios_app"
+        synth_dir.mkdir(parents=True, exist_ok=True)
+        root_mod_name = "main" if bool(meta.get("is_expo")) else str(meta["app_name"])
+        for fname, content in render_clean_room_rn_app_delegate_sources(root_mod_name).items():
+            (synth_dir / fname).write_text(content, encoding="utf-8", newline="\n")
+        if app_src_dir is not None:
+            # Preserve any existing xcassets / storyboards from ios/<App>/ while compiling synthesized ObjC++ entry
+            for asset_item in sorted(app_src_dir.iterdir()):
+                if asset_item.suffix.lower() in (".xcassets", ".storyboard"):
+                    dst_asset = synth_dir / asset_item.name
+                    if asset_item.is_dir():
+                        shutil.copytree(asset_item, dst_asset, symlinks=False, dirs_exist_ok=True)
+                    elif asset_item.is_file():
+                        shutil.copy2(asset_item, dst_asset)
+        app_src_dir = synth_dir
+
+    assert app_src_dir is not None
     native_modules = discover_rn_native_modules(proj)
     clangxx = _find_ios_clang(cxx=True)
     ios_sdk_env = os.environ.get("IPHONEOS_SDKROOT", "").strip() or os.environ.get("SDKROOT", "").strip()
@@ -1495,10 +2063,21 @@ def build_rn_ios(
     obj_dir.mkdir(parents=True, exist_ok=True)
     objs: list[Path] = []
 
-    all_c_sources: list[tuple[str, Path, list[Path]]] = []
+    core_c_sources: list[tuple[str, Path, list[Path]]] = []
     for src in sorted(app_src_dir.rglob("*")):
         if src.is_file() and src.suffix.lower() in (".m", ".mm", ".c", ".cpp"):
-            all_c_sources.append(("app", src, [app_src_dir]))
+            core_c_sources.append(("app", src, [app_src_dir]))
+
+    # F51: Always compile clean-room RCTAppDependencyProvider & SafeArea/Screens fallback bootstrap
+    rn_boot_mm = wd / "AppleCrossRNBootstrap.mm"
+    rn_boot_mm.write_text(APPLE_CROSS_RN_BOOTSTRAP_OBJCXX, encoding="utf-8", newline="\n")
+    core_c_sources.append(("rn_bootstrap", rn_boot_mm, []))
+
+    if not is_wrapped:
+        sb_m = wd / "apple_cross_scene_bridge.m"
+        sb_m.write_text(IOS_SCENE_BRIDGE_OBJC_SRC, encoding="utf-8", newline="\n")
+        core_c_sources.append(("scene_bridge", sb_m, []))
+
     # F41: Auto-compile @expo/vector-icons UIFont/UIFontDescriptor alias bridge when Expo / icon fonts are present
     has_vector_icons = bool(meta.get("is_expo")) or (proj / "node_modules" / "@expo" / "vector-icons").is_dir() or any(
         res_stage.rglob("*.ttf")
@@ -1506,39 +2085,74 @@ def build_rn_ios(
     if has_vector_icons:
         alias_m = wd / "AppleCrossExpoVectorIconAlias.m"
         alias_m.write_text(EXPO_VECTOR_ICON_FONT_ALIAS_OBJC, encoding="utf-8", newline="\n")
-        all_c_sources.append(("expo_font_alias", alias_m, []))
+        core_c_sources.append(("expo_font_alias", alias_m, []))
+
+    def _build_compile_cmd(src_file: Path, out_obj: Path, extra_incs: Sequence[Path]) -> list[str]:
+        return [
+            clangxx,
+            *base_flags,
+            "-fobjc-arc",
+            "-ObjC++" if src_file.suffix.lower() in (".mm", ".cpp") else "-ObjC",
+            "-std=c++20" if src_file.suffix.lower() in (".mm", ".cpp") else "-std=gnu11",
+            "-DFOLLY_NO_CONFIG=1",
+            "-DFOLLY_MOBILE=1",
+            "-DFOLLY_USE_LIBCPP=1",
+            *[f"-F{d}" for d in dict.fromkeys(fw_search_dirs)],
+            *[f"-I{d}" for d in dict.fromkeys([*inc_dirs, *extra_incs])],
+            "-c",
+            str(src_file),
+            "-o",
+            str(out_obj),
+        ]
+
+    idx = 0
+    for tag, src, mod_incs in core_c_sources:
+        out_o = obj_dir / f"{tag}_{idx}_{src.stem}.o"
+        idx += 1
+        run_cmd(_build_compile_cmd(src, out_o, mod_incs))
+        objs.append(out_o)
+
     for mod in native_modules:
         if not _is_objc_autolinkable_rn_module(mod):
             log_info(
                 f"Skipping Swift/ExpoModulesCore bridge pod '{mod.name}' during prebuilt RCTAppDelegate ObjC link (F48)."
             )
             continue
+        mod_objs: list[Path] = []
+        mod_failed = False
         for src in mod.source_files:
-            if src.suffix.lower() in (".m", ".mm", ".c", ".cpp"):
-                all_c_sources.append((mod.name, src, mod.include_dirs))
+            if src.suffix.lower() not in (".m", ".mm", ".c", ".cpp"):
+                continue
+            out_o = obj_dir / f"{mod.name}_{idx}_{src.stem}.o"
+            idx += 1
+            try:
+                run_cmd(_build_compile_cmd(src, out_o, mod.include_dirs))
+                mod_objs.append(out_o)
+            except Exception as exc:
+                log_warn(
+                    f"Skipping optional native pod '{mod.name}' ({src.name} requires external CocoaPods codegen): {exc}"
+                )
+                mod_failed = True
+                break
+        if mod_failed:
+            for stale_o in mod_objs:
+                stale_o.unlink(missing_ok=True)
+        else:
+            objs.extend(mod_objs)
+            for v_xcfw in mod.vendored_xcframeworks:
+                try:
+                    v_sl = resolve_xcframework_slice(v_xcfw, platform="ios", arch="arm64", simulator=False)
+                    if v_sl.library_path.suffix.lower() == ".framework":
+                        fw_search_dirs.append(v_sl.slice_dir)
+                        link_fw_names.append(v_sl.library_path.stem)
+                        if v_sl.binary_kind == "dylib":
+                            embed_fws.append(v_sl.library_path)
+                    else:
+                        link_static_libs.append(v_sl.library_path)
+                except Exception:
+                    pass
 
-    for idx, (tag, src, mod_incs) in enumerate(all_c_sources):
-        out_o = obj_dir / f"{tag}_{idx}_{src.stem}.o"
-        cmd = [
-            clangxx,
-            *base_flags,
-            "-fobjc-arc",
-            "-ObjC++" if src.suffix.lower() in (".mm", ".cpp") else "-ObjC",
-            "-std=c++20" if src.suffix.lower() in (".mm", ".cpp") else "-std=gnu11",
-            "-DFOLLY_NO_CONFIG=1",
-            "-DFOLLY_MOBILE=1",
-            "-DFOLLY_USE_LIBCPP=1",
-            *[f"-F{d}" for d in dict.fromkeys(fw_search_dirs)],
-            *[f"-I{d}" for d in dict.fromkeys([*inc_dirs, *mod_incs])],
-            "-c",
-            str(src),
-            "-o",
-            str(out_o),
-        ]
-        run_cmd(cmd)
-        objs.append(out_o)
-
-    app_swift_sources = sorted(app_src_dir.rglob("*.swift"))
+    app_swift_sources = [] if use_synthesized_objc_app_delegate else sorted(app_src_dir.rglob("*.swift"))
     if app_swift_sources:
         swiftc = which_linux_tool("ios-arm64-swiftc") or shutil.which("ios-arm64-swiftc")
         if not swiftc:

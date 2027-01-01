@@ -36,7 +36,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use walkdir::WalkDir;
 
 const MH_CIGAM_64: u32 = 0xCFFA_EDFE;
 const LC_SEGMENT_64: u32 = 0x19;
@@ -528,18 +527,23 @@ impl PreparedSignatureBlobs {
         let code_hashes: Vec<[u8; 32]> = if matches!(
             gpu_pref,
             core_macho::gpu_runtime::GpuBackendPref::Cuda
+                | core_macho::gpu_runtime::GpuBackendPref::Metal
                 | core_macho::gpu_runtime::GpuBackendPref::Vulkan
         ) || (gpu_pref == core_macho::gpu_runtime::GpuBackendPref::Auto
             && (n_code_slots >= 65_536
-                || (n_code_slots >= 512 && core_macho::gpu_runtime::GpuEngine::is_global_warm()))
+                || (n_code_slots >= 512
+                    && (core_macho::gpu_runtime::GpuEngine::is_global_warm()
+                        || core_macho::gpu_runtime::GpuEngine::global().has_uma_zero_copy_gpu())))
             && {
                 let probe = core_macho::gpu_runtime::GpuEngine::global().probe_report(gpu_pref);
-                probe.cuda_available || probe.vulkan_is_hardware_gpu
+                probe.cuda_available || probe.metal_available || probe.vulkan_is_hardware_gpu
             })
         {
             core_macho::gpu_runtime::GpuEngine::global()
                 .sha256_4k_pages(signed_prefix, gpu_pref)
                 .0
+        } else if signed_prefix.len().div_ceil(4096) == n_code_slots {
+            core_macho::gpu_runtime::cpu_sha256_4k_pages(signed_prefix)
         } else if n_code_slots >= 256 {
             let compute = || {
                 (0..n_code_slots)
@@ -998,6 +1002,132 @@ fn parse_macho64_layout(data: &[u8]) -> Result<MachO64Layout, String> {
     })
 }
 
+#[derive(Debug, Clone, Default)]
+struct ExistingSliceSig {
+    identifier: Option<String>,
+    hardened_runtime: bool,
+    entitlements_xml: Option<String>,
+}
+
+fn inspect_existing_slice_signature(buf: &[u8], layout: &MachO64Layout) -> ExistingSliceSig {
+    let mut out = ExistingSliceSig::default();
+    if layout.codesig_pos.is_none() || layout.codesig_size < 12 {
+        return out;
+    }
+    let start = layout.codesig_off as usize;
+    let end = start.saturating_add(layout.codesig_size as usize);
+    if end > buf.len() || start + 12 > end {
+        return out;
+    }
+    let sb = &buf[start..end];
+    if read_u32(sb, 0, true) != CSMAGIC_EMBEDDED_SIGNATURE {
+        return out;
+    }
+    let sb_len = (read_u32(sb, 4, true) as usize).min(sb.len());
+    let count = read_u32(sb, 8, true) as usize;
+    if count > 64 || 12usize.saturating_add(count * 8) > sb_len {
+        return out;
+    }
+    for idx in 0..count {
+        let slot = read_u32(sb, 12 + idx * 8, true);
+        let boff = read_u32(sb, 16 + idx * 8, true) as usize;
+        if boff + 8 > sb_len {
+            continue;
+        }
+        let bmagic = read_u32(sb, boff, true);
+        let blen = read_u32(sb, boff + 4, true) as usize;
+        if blen < 8 || boff.saturating_add(blen) > sb_len {
+            continue;
+        }
+        let blob = &sb[boff..boff + blen];
+        if (slot == CSSLOT_CODEDIRECTORY || (0x1000..=0x1006).contains(&slot))
+            && bmagic == CSMAGIC_CODEDIRECTORY
+            && blen >= 44
+        {
+            let flags = read_u32(blob, 12, true);
+            if (flags & CS_RUNTIME) != 0 {
+                out.hardened_runtime = true;
+            }
+            if out.identifier.is_none() {
+                let ident_off = read_u32(blob, 20, true) as usize;
+                if ident_off >= 44 && ident_off < blob.len() {
+                    if let Some(nul) = blob[ident_off..].iter().position(|&b| b == 0) {
+                        if let Ok(s) = std::str::from_utf8(&blob[ident_off..ident_off + nul]) {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                out.identifier = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        } else if slot == CSSLOT_ENTITLEMENTS && bmagic == CSMAGIC_EMBEDDED_ENTITLEMENTS && blen > 8 {
+            let mut raw_ent = &blob[8..];
+            while raw_ent.last() == Some(&0) {
+                raw_ent = &raw_ent[..raw_ent.len() - 1];
+            }
+            if let Ok(xml_str) = std::str::from_utf8(raw_ent) {
+                let cleaned = xml_str.replace("\r\n", "\n").replace('\r', "\n");
+                if !cleaned.trim().is_empty() && encode_entitlements_der(&cleaned).is_ok() {
+                    out.entitlements_xml = Some(cleaned);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn inspect_existing_macho_signature(data: &[u8]) -> ExistingSliceSig {
+    if data.len() < 32 || &data[..8] == AR_MAGIC {
+        return ExistingSliceSig::default();
+    }
+    let be_magic = u32::from_be_bytes(data[0..4].try_into().unwrap());
+    let le_magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) || matches!(le_magic, FAT_MAGIC | FAT_MAGIC_64)
+    {
+        let (fat_be, is_fat64) = if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) {
+            (true, be_magic == FAT_MAGIC_64)
+        } else {
+            (false, le_magic == FAT_MAGIC_64)
+        };
+        let nfat = read_u32(data, 4, fat_be) as usize;
+        let entry_sz = if is_fat64 { 32 } else { 20 };
+        if nfat == 0 || nfat > 64 || 8 + nfat * entry_sz > data.len() {
+            return ExistingSliceSig::default();
+        }
+        for idx in 0..nfat {
+            let eoff = 8 + idx * entry_sz;
+            let (sl_off, sl_sz) = if is_fat64 {
+                (read_u64(data, eoff + 8, fat_be), read_u64(data, eoff + 16, fat_be))
+            } else {
+                (
+                    read_u32(data, eoff + 8, fat_be) as u64,
+                    read_u32(data, eoff + 12, fat_be) as u64,
+                )
+            };
+            if let (Ok(st), Ok(sz)) = (usize::try_from(sl_off), usize::try_from(sl_sz)) {
+                if st.saturating_add(sz) <= data.len() {
+                    let sl = &data[st..st + sz];
+                    if let Ok(lay) = parse_macho64_layout(sl) {
+                        let sig = inspect_existing_slice_signature(sl, &lay);
+                        if sig.hardened_runtime
+                            || sig.entitlements_xml.is_some()
+                            || sig.identifier.is_some()
+                        {
+                            return sig;
+                        }
+                    }
+                }
+            }
+        }
+        return ExistingSliceSig::default();
+    }
+    if let Ok(lay) = parse_macho64_layout(data) {
+        return inspect_existing_slice_signature(data, &lay);
+    }
+    ExistingSliceSig::default()
+}
+
 fn sign_macho64_slice(
     raw_slice: &[u8],
     identifier: &str,
@@ -1008,6 +1138,14 @@ fn sign_macho64_slice(
 ) -> Result<Vec<u8>, String> {
     let mut buf = raw_slice.to_vec();
     let initial = parse_macho64_layout(&buf)?;
+    let existing_sig = inspect_existing_slice_signature(&buf, &initial);
+    let effective_ident = if !identifier.trim().is_empty() {
+        identifier
+    } else {
+        existing_sig.identifier.as_deref().unwrap_or("binary")
+    };
+    let effective_ent = entitlements_xml.or(existing_sig.entitlements_xml.as_deref());
+    let effective_hr = hardened_runtime || existing_sig.hardened_runtime;
 
     // 1. Strip any existing trailing LC_CODE_SIGNATURE payload cleanly before re-aligning/signing
     if let Some(cs_pos) = initial.codesig_pos {
@@ -1038,6 +1176,17 @@ fn sign_macho64_slice(
     }
 
     let mut layout = parse_macho64_layout(&buf)?;
+
+    // 2b. F45 Pure-Rust Auto-Reclaim: if an external Mach-O (Go/Zig/Rust/KMP) lacks 16B headerpad
+    // before the first section for inserting `LC_CODE_SIGNATURE`, reclaim non-essential metadata
+    // load commands (`LC_LINKER_OPTIMIZATION_HINT`, `LC_ATOM_INFO`, `LC_NOTE`, `LC_SOURCE_VERSION`,
+    // `LC_DATA_IN_CODE`, `LC_SEGMENT_SPLIT_INFO`, `LC_FUNCTION_STARTS`) in-place!
+    if layout.codesig_pos.is_none()
+        && (32u64 + layout.sizeofcmds as u64 + 16) > layout.min_section_off
+        && reclaim_thin_macho64_headerpad(&mut buf, layout.min_section_off)
+    {
+        layout = parse_macho64_layout(&buf)?;
+    }
 
     // 3. Ensure LC_CODE_SIGNATURE load command exists (append if absent)
     let cs_cmd_pos = if let Some(existing_pos) = layout.codesig_pos {
@@ -1072,11 +1221,11 @@ fn sign_macho64_slice(
 
     // 5. Prepare deterministic SuperBlob sizes and finalize Mach-O headers BEFORE hashing page 0
     let prepared = prepare_signature_blobs(
-        identifier,
+        effective_ident,
         info_plist,
         code_resources,
-        entitlements_xml,
-        hardened_runtime,
+        effective_ent,
+        effective_hr,
     )?;
     let sb_len = prepared.superblob_length(cs_off);
     let cs_datasize = align_up(sb_len as u64, 16);
@@ -1105,7 +1254,7 @@ fn sign_macho64_slice(
     );
 
     // 6. Compute CodeDirectory hashes over finalized [0..cs_off] and append padded SuperBlob
-    let exec_seg_flags = exec_seg_flags_from_entitlements(layout.filetype, entitlements_xml);
+    let exec_seg_flags = exec_seg_flags_from_entitlements(layout.filetype, effective_ent);
     let sb = prepared.build_superblob(
         &buf[..cs_off as usize],
         layout.text_fileoff,
@@ -1118,6 +1267,92 @@ fn sign_macho64_slice(
     buf.resize(final_len, 0);
 
     Ok(buf)
+}
+
+/// F45 Pure-Rust headerpad reclaimer for thin 64-bit Mach-O slices lacking 16 bytes for `LC_CODE_SIGNATURE`.
+pub fn reclaim_thin_macho64_headerpad(buf: &mut [u8], min_section_off: u64) -> bool {
+    if buf.len() < 32 {
+        return false;
+    }
+    let le_m = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    let be_m = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+    let be = if le_m == 0xFEED_FACF {
+        false
+    } else if be_m == 0xFEED_FACF {
+        true
+    } else {
+        return false;
+    };
+    let ncmds = read_u32(buf, 16, be) as usize;
+    let sizeofcmds = read_u32(buf, 20, be) as usize;
+    let cmds_end = 32usize.saturating_add(sizeofcmds);
+    if cmds_end > buf.len() || (min_section_off as usize) < cmds_end {
+        return false;
+    }
+    let free_pad = (min_section_off as usize).saturating_sub(cmds_end);
+    if free_pad >= 16 {
+        return false;
+    }
+    let needed = 16 - free_pad;
+    let mut pos = 32usize;
+    // (pos, size, cmd, priority) — lower priority number = drop first
+    let mut spans: Vec<(usize, usize, u32, Option<u8>)> = Vec::with_capacity(ncmds);
+    for _ in 0..ncmds {
+        if pos + 8 > cmds_end {
+            return false;
+        }
+        let cmd = read_u32(buf, pos, be);
+        let csz = read_u32(buf, pos + 4, be) as usize;
+        if csz < 8 || pos + csz > cmds_end {
+            return false;
+        }
+        let prio = match cmd {
+            0x2E => Some(1), // LC_LINKER_OPTIMIZATION_HINT
+            0x36 => Some(2), // LC_ATOM_INFO
+            0x31 => Some(3), // LC_NOTE
+            0x2B => Some(4), // LC_DYLIB_CODE_SIGN_DRS
+            0x2A => Some(5), // LC_SOURCE_VERSION
+            0x29 => Some(6), // LC_DATA_IN_CODE
+            0x1E => Some(7), // LC_SEGMENT_SPLIT_INFO
+            0x26 => Some(8), // LC_FUNCTION_STARTS
+            _ => None,
+        };
+        spans.push((pos, csz, cmd, prio));
+        pos += csz;
+    }
+    let mut candidates: Vec<(u8, usize)> = spans
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(_, _, _, p))| p.map(|pr| (pr, idx)))
+        .collect();
+    candidates.sort_by_key(|&(pr, idx)| (pr, idx));
+
+    let mut drop_mask = vec![false; spans.len()];
+    let mut reclaimed = 0usize;
+    let mut dropped = 0usize;
+    for (_, idx) in candidates {
+        if reclaimed >= needed {
+            break;
+        }
+        drop_mask[idx] = true;
+        reclaimed += spans[idx].1;
+        dropped += 1;
+    }
+    if reclaimed < needed || dropped == 0 {
+        return false;
+    }
+    let mut kept = Vec::with_capacity(sizeofcmds - reclaimed);
+    for (idx, &(cpos, csz, _, _)) in spans.iter().enumerate() {
+        if !drop_mask[idx] {
+            kept.extend_from_slice(&buf[cpos..cpos + csz]);
+        }
+    }
+    let new_sizeof = kept.len();
+    buf[32..32 + new_sizeof].copy_from_slice(&kept);
+    buf[32 + new_sizeof..cmds_end].fill(0);
+    write_u32(buf, 16, (ncmds - dropped) as u32, be);
+    write_u32(buf, 20, new_sizeof as u32, be);
+    true
 }
 
 /// Ad-hoc sign thin 64-bit or Universal2 Fat Mach-O bytes.
@@ -1183,7 +1418,47 @@ pub fn sign_macho_bytes(
             slices_meta.push((cpu, sub, sl_off, sl_sz, align_bits, resv));
         }
 
-        let mut signed_slices: Vec<(u32, u32, Vec<u8>, u32, u32)> = Vec::with_capacity(nfat);
+        type SignedMachoSlice = (u32, u32, Vec<u8>, u32, u32);
+        let mut signed_slices: Vec<SignedMachoSlice> = Vec::with_capacity(nfat);
+        #[cfg(not(target_arch = "wasm32"))]
+        if slices_meta.len() >= 2 {
+            let par_res: Vec<Result<SignedMachoSlice, String>> =
+                std::thread::scope(|s| {
+                    let mut hs = Vec::with_capacity(slices_meta.len());
+                    for &(cpu, sub, sl_off, sl_sz, align_bits, resv) in &slices_meta {
+                        let sl_bytes = &data[sl_off as usize..(sl_off + sl_sz) as usize];
+                        hs.push(s.spawn(move || {
+                            let signed = sign_macho64_slice(
+                                sl_bytes,
+                                identifier,
+                                info_plist,
+                                code_resources,
+                                entitlements_xml,
+                                hardened_runtime,
+                            )?;
+                            Ok((cpu, sub, signed, align_bits, resv))
+                        }));
+                    }
+                    hs.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+            for item in par_res {
+                signed_slices.push(item?);
+            }
+        } else {
+            for (cpu, sub, sl_off, sl_sz, align_bits, resv) in slices_meta {
+                let sl_bytes = &data[sl_off as usize..(sl_off + sl_sz) as usize];
+                let signed = sign_macho64_slice(
+                    sl_bytes,
+                    identifier,
+                    info_plist,
+                    code_resources,
+                    entitlements_xml,
+                    hardened_runtime,
+                )?;
+                signed_slices.push((cpu, sub, signed, align_bits, resv));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         for (cpu, sub, sl_off, sl_sz, align_bits, resv) in slices_meta {
             let sl_bytes = &data[sl_off as usize..(sl_off + sl_sz) as usize];
             let signed = sign_macho64_slice(
@@ -1284,8 +1559,18 @@ fn xml_escape(s: &str) -> String {
 }
 
 enum ResourceEntry {
-    File { sha1_b64: String, sha256_b64: String },
-    Symlink { target: String },
+    File {
+        sha1_b64: String,
+        sha256_b64: String,
+        optional: bool,
+    },
+    Symlink {
+        target: String,
+    },
+    NestedCode {
+        cdhash_b64: String,
+        requirement: String,
+    },
 }
 
 fn is_suppressed_rel(rel: &str, suppressed: &HashSet<String>) -> bool {
@@ -1303,8 +1588,182 @@ fn is_suppressed_rel(rel: &str, suppressed: &HashSet<String>) -> bool {
     false
 }
 
+fn is_macos_nested_code_location(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    if lower.ends_with(".dsym") || lower.contains(".dsym/") {
+        return false;
+    }
+    if !rel.contains('/') {
+        return !matches!(
+            rel,
+            "Info.plist"
+                | "PkgInfo"
+                | "version.plist"
+                | "embedded.provisionprofile"
+                | "Resources"
+        );
+    }
+    const NESTED_PREFIXES: &[&str] = &[
+        "Frameworks/",
+        "SharedFrameworks/",
+        "PlugIns/",
+        "Plug-ins/",
+        "XPCServices/",
+        "Helpers/",
+        "MacOS/",
+        "Library/Automator/",
+        "Library/Spotlight/",
+        "Library/LoginItems/",
+    ];
+    NESTED_PREFIXES.iter().any(|pfx| rel.starts_with(pfx))
+}
+
+fn hex_lower_20(bytes20: &[u8; 20]) -> String {
+    let mut s = String::with_capacity(40);
+    for b in bytes20 {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn extract_slice_cdhash20(slice: &[u8]) -> Option<[u8; 20]> {
+    let lay = parse_macho64_layout(slice).ok()?;
+    if lay.codesig_pos.is_none() || lay.codesig_size < 12 {
+        return None;
+    }
+    let st = usize::try_from(lay.codesig_off).ok()?;
+    let end = st.checked_add(usize::try_from(lay.codesig_size).ok()?)?;
+    if end > slice.len() || st + 12 > end {
+        return None;
+    }
+    let sb = &slice[st..end];
+    if read_u32(sb, 0, true) != CSMAGIC_EMBEDDED_SIGNATURE {
+        return None;
+    }
+    let sb_len = (read_u32(sb, 4, true) as usize).min(sb.len());
+    let count = read_u32(sb, 8, true) as usize;
+    if count > 64 || 12usize.saturating_add(count * 8) > sb_len {
+        return None;
+    }
+    let mut best_cd: Option<&[u8]> = None;
+    for idx in 0..count {
+        let slot = read_u32(sb, 12 + idx * 8, true);
+        let boff = read_u32(sb, 16 + idx * 8, true) as usize;
+        if boff + 8 > sb_len {
+            continue;
+        }
+        let bmagic = read_u32(sb, boff, true);
+        let blen = read_u32(sb, boff + 4, true) as usize;
+        if blen < 44 || boff.saturating_add(blen) > sb_len || bmagic != CSMAGIC_CODEDIRECTORY {
+            continue;
+        }
+        let cd = &sb[boff..boff + blen];
+        if slot == CSSLOT_CODEDIRECTORY {
+            best_cd = Some(cd);
+            if cd[37] == CS_HASHTYPE_SHA256 {
+                break;
+            }
+        } else if (0x1000..=0x1006).contains(&slot)
+            && (best_cd.is_none() || cd[37] == CS_HASHTYPE_SHA256)
+        {
+            best_cd = Some(cd);
+        }
+    }
+    let cd = best_cd?;
+    let mut out = [0u8; 20];
+    if cd[37] == 1 {
+        let d = sha1_digest(cd);
+        out.copy_from_slice(&d[..20]);
+    } else {
+        let d = sha256_bytes(cd);
+        out.copy_from_slice(&d[..20]);
+    }
+    Some(out)
+}
+
+fn extract_nested_code_cdhash_and_req(target: &Path) -> Option<(String, String)> {
+    let bin_path: PathBuf = if target.is_dir() {
+        inspect_bundle_layout(target).main_exec_path?
+    } else {
+        target.to_path_buf()
+    };
+    if !is_macho_file(&bin_path) {
+        return None;
+    }
+    let data = fs::read(&bin_path).ok()?;
+    if data.len() < 32 || &data[..8] == AR_MAGIC {
+        return None;
+    }
+    let be_magic = u32::from_be_bytes(data[0..4].try_into().ok()?);
+    let le_magic = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    let mut cdhashes: Vec<[u8; 20]> = Vec::new();
+    if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) || matches!(le_magic, FAT_MAGIC | FAT_MAGIC_64)
+    {
+        let (fat_be, is_fat64) = if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) {
+            (true, be_magic == FAT_MAGIC_64)
+        } else {
+            (false, le_magic == FAT_MAGIC_64)
+        };
+        let nfat = read_u32(&data, 4, fat_be) as usize;
+        let entry_sz = if is_fat64 { 32 } else { 20 };
+        if nfat == 0 || nfat > 64 || 8 + nfat * entry_sz > data.len() {
+            return None;
+        }
+        for idx in 0..nfat {
+            let eoff = 8 + idx * entry_sz;
+            let (sl_off, sl_sz) = if is_fat64 {
+                (
+                    read_u64(&data, eoff + 8, fat_be),
+                    read_u64(&data, eoff + 16, fat_be),
+                )
+            } else {
+                (
+                    read_u32(&data, eoff + 8, fat_be) as u64,
+                    read_u32(&data, eoff + 12, fat_be) as u64,
+                )
+            };
+            let st = usize::try_from(sl_off).ok()?;
+            let sz = usize::try_from(sl_sz).ok()?;
+            if st.saturating_add(sz) > data.len() {
+                return None;
+            }
+            cdhashes.push(extract_slice_cdhash20(&data[st..st + sz])?);
+        }
+    } else {
+        cdhashes.push(extract_slice_cdhash20(&data)?);
+    }
+    if cdhashes.is_empty() {
+        return None;
+    }
+    let cdhash_b64 = base64_encode(&cdhashes[0]);
+    let mut clauses: Vec<String> = Vec::with_capacity(cdhashes.len());
+    for h in &cdhashes {
+        let clause = format!("cdhash H\"{}\"", hex_lower_20(h));
+        if !clauses.contains(&clause) {
+            clauses.push(clause);
+        }
+    }
+    Some((cdhash_b64, clauses.join(" or ")))
+}
+
 fn build_code_resources_xml(content_root: &Path, main_exec_rel: Option<&str>) -> Result<String, String> {
     let mut entries: BTreeMap<String, ResourceEntry> = BTreeMap::new();
+
+    // Match Apple BundleDiskRep::setup() (`bundlediskrep.cpp` & `StaticCode.cpp`):
+    // non-shallow macOS `Contents/` bundles and versioned `Versions/<ver>` frameworks use
+    // `resourcesRelativePath() == "Resources/"` (`allowedResourceOmissions()` requires
+    // `^Resources/.*\.lproj/locversion.plist$` rather than flat `^.*\.lproj/locversion.plist$`).
+    let root_name = content_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let parent_name = content_root
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let use_resources_rules = root_name == "Contents" || parent_name == "Versions";
 
     // Detect versioned `.framework` virtual symlinks so flattened Windows NTFS
     // (`ReparsePoint == 0`) bundles (e.g. Electron) emit identical `<symlink>`
@@ -1322,11 +1781,22 @@ fn build_code_resources_xml(content_root: &Path, main_exec_rel: Option<&str>) ->
             Err(_) => (Vec::new(), HashSet::new()),
         };
 
-    for ent in WalkDir::new(content_root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    let mut ntfs_flattened_bundles: HashSet<String> = HashSet::new();
+    for (vrel, _) in &virtual_symlinks {
+        if let Some(fw_pos) = vrel.find(".framework/") {
+            let fw_rel = &vrel[..fw_pos + ".framework".len()];
+            let fw_cur = content_root.join(fw_rel).join("Versions/Current");
+            let has_real_posix_symlink = fs::symlink_metadata(&fw_cur)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if !has_real_posix_symlink {
+                ntfs_flattened_bundles.insert(fw_rel.to_string());
+            }
+        }
+    }
+    let mut sealed_nested_bundles: HashSet<String> = HashSet::new();
+
+    for ent in core_macho::constants::safe_walk_dir(content_root, false) {
         if ent.depth() == 0 {
             continue;
         }
@@ -1342,7 +1812,9 @@ fn build_code_resources_xml(content_root: &Path, main_exec_rel: Option<&str>) ->
         {
             continue;
         }
-        if is_suppressed_rel(&rel, &suppressed_paths) {
+        if is_suppressed_rel(&rel, &suppressed_paths)
+            || is_suppressed_rel(&rel, &sealed_nested_bundles)
+        {
             continue;
         }
         if let Some(mrel) = main_exec_rel {
@@ -1354,7 +1826,11 @@ fn build_code_resources_xml(content_root: &Path, main_exec_rel: Option<&str>) ->
         if fname == ".DS_Store" {
             continue;
         }
-        if rel.ends_with(".lproj/locversion.plist") || rel.contains(".lproj/locversion.plist") {
+        if use_resources_rules {
+            if rel.starts_with("Resources/") && rel.ends_with(".lproj/locversion.plist") {
+                continue;
+            }
+        } else if rel.ends_with(".lproj/locversion.plist") || rel.contains(".lproj/locversion.plist") {
             continue;
         }
 
@@ -1370,18 +1846,66 @@ fn build_code_resources_xml(content_root: &Path, main_exec_rel: Option<&str>) ->
             continue;
         }
 
+        if use_resources_rules
+            && ent.file_type().is_dir()
+            && fname.contains('.')
+            && !fname.to_ascii_lowercase().ends_with(".dsym")
+            && is_macos_nested_code_location(&rel)
+            && !ntfs_flattened_bundles.contains(&rel)
+        {
+            if let Some((cdhash_b64, requirement)) = extract_nested_code_cdhash_and_req(path) {
+                sealed_nested_bundles.insert(rel.clone());
+                entries.insert(
+                    rel,
+                    ResourceEntry::NestedCode {
+                        cdhash_b64,
+                        requirement,
+                    },
+                );
+            }
+            continue;
+        }
+
         if ent.file_type().is_file() {
+            if use_resources_rules && is_macos_nested_code_location(&rel) {
+                if let Some((cdhash_b64, requirement)) = extract_nested_code_cdhash_and_req(path) {
+                    entries.insert(
+                        rel,
+                        ResourceEntry::NestedCode {
+                            cdhash_b64,
+                            requirement,
+                        },
+                    );
+                    continue;
+                }
+            }
             let raw = fs::read(path)
                 .map_err(|e| format!("Failed reading bundle resource {}: {e}", path.display()))?;
             let sha1_b64 = base64_encode(&sha1_digest(&raw));
             let sha256_b64 = base64_encode(&sha256_bytes(&raw));
-            entries.insert(rel, ResourceEntry::File { sha1_b64, sha256_b64 });
+            let optional = if use_resources_rules {
+                rel.starts_with("Resources/")
+                    && !rel.starts_with("Resources/Base.lproj/")
+                    && rel["Resources/".len()..].contains(".lproj/")
+            } else {
+                !rel.starts_with("Base.lproj/") && rel.contains(".lproj/")
+            };
+            entries.insert(
+                rel,
+                ResourceEntry::File {
+                    sha1_b64,
+                    sha256_b64,
+                    optional,
+                },
+            );
         }
     }
 
-    // Inject canonical versioned `.framework` POSIX `<symlink>` entries
+    // Inject canonical versioned `.framework` POSIX `<symlink>` entries for NTFS-flattened frameworks
     for (rel, target) in virtual_symlinks {
-        entries.entry(rel).or_insert(ResourceEntry::Symlink { target });
+        if !is_suppressed_rel(&rel, &sealed_nested_bundles) {
+            entries.entry(rel).or_insert(ResourceEntry::Symlink { target });
+        }
     }
 
     let mut out = String::with_capacity(4096 + entries.len() * 192);
@@ -1395,12 +1919,24 @@ fn build_code_resources_xml(content_root: &Path, main_exec_rel: Option<&str>) ->
     );
 
     for (rel, item) in &entries {
-        if let ResourceEntry::File { sha1_b64, .. } = item {
+        if use_resources_rules && rel != "version.plist" && !rel.starts_with("Resources/") {
+            continue;
+        }
+        if let ResourceEntry::File {
+            sha1_b64, optional, ..
+        } = item
+        {
             out.push_str("\t\t<key>");
             out.push_str(&xml_escape(rel));
-            out.push_str("</key>\n\t\t<data>\n\t\t");
-            out.push_str(sha1_b64);
-            out.push_str("\n\t\t</data>\n");
+            if *optional {
+                out.push_str("</key>\n\t\t<dict>\n\t\t\t<key>hash</key>\n\t\t\t<data>\n\t\t\t");
+                out.push_str(sha1_b64);
+                out.push_str("\n\t\t\t</data>\n\t\t\t<key>optional</key>\n\t\t\t<true/>\n\t\t</dict>\n");
+            } else {
+                out.push_str("</key>\n\t\t<data>\n\t\t");
+                out.push_str(sha1_b64);
+                out.push_str("\n\t\t</data>\n");
+            }
         }
     }
 
@@ -1411,12 +1947,20 @@ fn build_code_resources_xml(content_root: &Path, main_exec_rel: Option<&str>) ->
             continue;
         }
         match item {
-            ResourceEntry::File { sha256_b64, .. } => {
+            ResourceEntry::File {
+                sha256_b64,
+                optional,
+                ..
+            } => {
                 out.push_str("\t\t<key>");
                 out.push_str(&xml_escape(rel));
                 out.push_str("</key>\n\t\t<dict>\n\t\t\t<key>hash2</key>\n\t\t\t<data>\n\t\t\t");
                 out.push_str(sha256_b64);
-                out.push_str("\n\t\t\t</data>\n\t\t</dict>\n");
+                if *optional {
+                    out.push_str("\n\t\t\t</data>\n\t\t\t<key>optional</key>\n\t\t\t<true/>\n\t\t</dict>\n");
+                } else {
+                    out.push_str("\n\t\t\t</data>\n\t\t</dict>\n");
+                }
             }
             ResourceEntry::Symlink { target } => {
                 out.push_str("\t\t<key>");
@@ -1425,100 +1969,225 @@ fn build_code_resources_xml(content_root: &Path, main_exec_rel: Option<&str>) ->
                 out.push_str(&xml_escape(target));
                 out.push_str("</string>\n\t\t</dict>\n");
             }
+            ResourceEntry::NestedCode {
+                cdhash_b64,
+                requirement,
+            } => {
+                out.push_str("\t\t<key>");
+                out.push_str(&xml_escape(rel));
+                out.push_str("</key>\n\t\t<dict>\n\t\t\t<key>cdhash</key>\n\t\t\t<data>\n\t\t\t");
+                out.push_str(cdhash_b64);
+                out.push_str("\n\t\t\t</data>\n\t\t\t<key>requirement</key>\n\t\t\t<string>");
+                out.push_str(&xml_escape(requirement));
+                out.push_str("</string>\n\t\t</dict>\n");
+            }
         }
     }
 
-    out.push_str(
-        "\t</dict>\n\
-         \t<key>rules</key>\n\
-         \t<dict>\n\
-         \t\t<key>^.*</key>\n\
-         \t\t<true/>\n\
-         \t\t<key>^.*\\.lproj/</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>optional</key>\n\
-         \t\t\t<true/>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>1000</real>\n\
-         \t\t</dict>\n\
-         \t\t<key>^.*\\.lproj/locversion.plist$</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>omit</key>\n\
-         \t\t\t<true/>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>1100</real>\n\
-         \t\t</dict>\n\
-         \t\t<key>^Base\\.lproj/</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>1010</real>\n\
-         \t\t</dict>\n\
-         \t\t<key>^version.plist$</key>\n\
-         \t\t<true/>\n\
-         \t</dict>\n\
-         \t<key>rules2</key>\n\
-         \t<dict>\n\
-         \t\t<key>.*\\.dSYM($|/)</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>11</real>\n\
-         \t\t</dict>\n\
-         \t\t<key>^(.*/)?\\.DS_Store$</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>omit</key>\n\
-         \t\t\t<true/>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>2000</real>\n\
-         \t\t</dict>\n\
-         \t\t<key>^.*</key>\n\
-         \t\t<true/>\n\
-         \t\t<key>^.*\\.lproj/</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>optional</key>\n\
-         \t\t\t<true/>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>1000</real>\n\
-         \t\t</dict>\n\
-         \t\t<key>^.*\\.lproj/locversion.plist$</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>omit</key>\n\
-         \t\t\t<true/>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>1100</real>\n\
-         \t\t</dict>\n\
-         \t\t<key>^Base\\.lproj/</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>1010</real>\n\
-         \t\t</dict>\n\
-         \t\t<key>^Info\\.plist$</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>omit</key>\n\
-         \t\t\t<true/>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>20</real>\n\
-         \t\t</dict>\n\
-         \t\t<key>^PkgInfo$</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>omit</key>\n\
-         \t\t\t<true/>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>20</real>\n\
-         \t\t</dict>\n\
-         \t\t<key>^embedded\\.provisionprofile$</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>20</real>\n\
-         \t\t</dict>\n\
-         \t\t<key>^version\\.plist$</key>\n\
-         \t\t<dict>\n\
-         \t\t\t<key>weight</key>\n\
-         \t\t\t<real>20</real>\n\
-         \t\t</dict>\n\
-         \t</dict>\n\
-         </dict>\n\
-         </plist>\n",
-    );
+    if use_resources_rules {
+        out.push_str(
+            "\t</dict>\n\
+             \t<key>rules</key>\n\
+             \t<dict>\n\
+             \t\t<key>^Resources/</key>\n\
+             \t\t<true/>\n\
+             \t\t<key>^Resources/.*\\.lproj/</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>optional</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1000</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^Resources/.*\\.lproj/locversion.plist$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>omit</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1100</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^Resources/Base\\.lproj/</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1010</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^version.plist$</key>\n\
+             \t\t<true/>\n\
+             \t</dict>\n\
+             \t<key>rules2</key>\n\
+             \t<dict>\n\
+             \t\t<key>.*\\.dSYM($|/)</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>11</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^(.*/)?\\.DS_Store$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>omit</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>2000</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>nested</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>10</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^.*</key>\n\
+             \t\t<true/>\n\
+             \t\t<key>^Info\\.plist$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>omit</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>20</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^PkgInfo$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>omit</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>20</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^Resources/</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>20</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^Resources/.*\\.lproj/</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>optional</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1000</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^Resources/.*\\.lproj/locversion.plist$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>omit</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1100</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^Resources/Base\\.lproj/</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1010</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^[^/]+$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>nested</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>10</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^embedded\\.provisionprofile$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>20</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^version\\.plist$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>20</real>\n\
+             \t\t</dict>\n\
+             \t</dict>\n\
+             </dict>\n\
+             </plist>\n",
+        );
+    } else {
+        out.push_str(
+            "\t</dict>\n\
+             \t<key>rules</key>\n\
+             \t<dict>\n\
+             \t\t<key>^.*</key>\n\
+             \t\t<true/>\n\
+             \t\t<key>^.*\\.lproj/</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>optional</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1000</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^.*\\.lproj/locversion.plist$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>omit</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1100</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^Base\\.lproj/</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1010</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^version.plist$</key>\n\
+             \t\t<true/>\n\
+             \t</dict>\n\
+             \t<key>rules2</key>\n\
+             \t<dict>\n\
+             \t\t<key>.*\\.dSYM($|/)</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>11</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^(.*/)?\\.DS_Store$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>omit</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>2000</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^.*</key>\n\
+             \t\t<true/>\n\
+             \t\t<key>^.*\\.lproj/</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>optional</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1000</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^.*\\.lproj/locversion.plist$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>omit</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1100</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^Base\\.lproj/</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>1010</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^Info\\.plist$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>omit</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>20</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^PkgInfo$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>omit</key>\n\
+             \t\t\t<true/>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>20</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^embedded\\.provisionprofile$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>20</real>\n\
+             \t\t</dict>\n\
+             \t\t<key>^version\\.plist$</key>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>weight</key>\n\
+             \t\t\t<real>20</real>\n\
+             \t\t</dict>\n\
+             \t</dict>\n\
+             </dict>\n\
+             </plist>\n",
+        );
+    }
 
     Ok(out)
 }
@@ -1679,9 +2348,23 @@ fn sign_single_binary_file(
 ) -> Result<SignedTargetInfo, String> {
     let raw = fs::read(bin_path)
         .map_err(|e| format!("Failed reading Mach-O {}: {e}", bin_path.display()))?;
+    let existing_sig = inspect_existing_macho_signature(&raw);
+    let effective_ident = if !identifier.trim().is_empty() {
+        identifier.to_string()
+    } else {
+        existing_sig.identifier.clone().unwrap_or_else(|| {
+            bin_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("binary")
+                .to_string()
+        })
+    };
+    let effective_has_ent = entitlements_xml.is_some() || existing_sig.entitlements_xml.is_some();
+    let effective_hr = hardened_runtime || existing_sig.hardened_runtime;
     let (signed, slices, is_universal) = sign_macho_bytes(
         &raw,
-        identifier,
+        &effective_ident,
         info_plist,
         code_resources,
         entitlements_xml,
@@ -1716,12 +2399,12 @@ fn sign_single_binary_file(
 
     Ok(SignedTargetInfo {
         path: canonicalize_clean(bin_path).to_string_lossy().into_owned(),
-        identifier: identifier.to_string(),
+        identifier: effective_ident,
         slices,
         is_universal,
-        has_entitlements: entitlements_xml.is_some(),
-        has_der_entitlements: entitlements_xml.is_some(),
-        hardened_runtime,
+        has_entitlements: effective_has_ent,
+        has_der_entitlements: effective_has_ent,
+        hardened_runtime: effective_hr,
     })
 }
 
@@ -1741,11 +2424,7 @@ fn sign_bundle_recursive(
     // 1. Bottom-up: find and sign direct nested bundles first (deepest-first)
     if deep {
         let mut nested_bundles: Vec<PathBuf> = Vec::new();
-        for ent in WalkDir::new(&layout.content_root)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
+        for ent in core_macho::constants::safe_walk_dir(&layout.content_root, false) {
             if ent.depth() == 0 || !ent.file_type().is_dir() || ent.path_is_symlink() {
                 continue;
             }
@@ -1796,11 +2475,7 @@ fn sign_bundle_recursive(
             .unwrap_or_default();
         let main_canon = layout.main_exec_path.as_deref().map(canonicalize_clean);
         let mut loose_machos: Vec<PathBuf> = Vec::new();
-        for ent in WalkDir::new(&layout.content_root)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
+        for ent in core_macho::constants::safe_walk_dir(&layout.content_root, false) {
             if !ent.file_type().is_file() || ent.path_is_symlink() {
                 continue;
             }
@@ -1828,13 +2503,17 @@ fn sign_bundle_recursive(
             if already_signed.contains(&canon) {
                 continue;
             }
-            let embedded_info = fs::read(&lm)
-                .ok()
-                .and_then(|b| extract_macho_embedded_info_plist(&b));
+            let raw_lm = fs::read(&lm).ok();
+            let embedded_info = raw_lm
+                .as_deref()
+                .and_then(extract_macho_embedded_info_plist);
             let embedded_bid = embedded_info
                 .as_deref()
                 .and_then(extract_plist_bundle_identifier);
-            let ident = embedded_bid.unwrap_or_else(|| {
+            let prev_ident = raw_lm
+                .as_deref()
+                .and_then(|b| inspect_existing_macho_signature(b).identifier);
+            let ident = embedded_bid.or(prev_ident).unwrap_or_else(|| {
                 lm.file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("dylib")
@@ -1982,12 +2661,16 @@ pub fn run_codesign_adhoc(cfg: &CodesignAdhocConfig) -> Result<CodesignAdhocRepo
                 cfg.target_path.display()
             ));
         }
-        let embedded_info = fs::read(&cfg.target_path)
-            .ok()
-            .and_then(|b| extract_macho_embedded_info_plist(&b));
+        let raw_target = fs::read(&cfg.target_path).ok();
+        let embedded_info = raw_target
+            .as_deref()
+            .and_then(extract_macho_embedded_info_plist);
         let embedded_bid = embedded_info
             .as_deref()
             .and_then(extract_plist_bundle_identifier);
+        let prev_ident = raw_target
+            .as_deref()
+            .and_then(|b| inspect_existing_macho_signature(b).identifier);
         let ident = cfg
             .identifier
             .as_deref()
@@ -1995,6 +2678,7 @@ pub fn run_codesign_adhoc(cfg: &CodesignAdhocConfig) -> Result<CodesignAdhocRepo
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .or(embedded_bid)
+            .or(prev_ident)
             .unwrap_or_else(|| {
                 cfg.target_path
                     .file_name()

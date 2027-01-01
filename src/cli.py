@@ -24,9 +24,10 @@ from src.common import (
     which_linux_tool,
 )
 from src.export_env import export_toolchain_env
-from src.fetch_apple_clt import stage_sdk
+from src.fetch_apple_clt import discover_native_macos_host_sdks, stage_sdk
 from src.setup_tools import (
     install_apt_packages,
+    install_ikernel_arm64,
     install_libdmg_hfsplus,
     install_nsh,
     install_rcodesign,
@@ -83,9 +84,20 @@ def run_setup() -> dict[str, str]:
     brew_deps = get_input("brew-deps", "")
     explicit_work_dir = get_input("work-dir", "")
 
+    native_macos_sdks = (
+        discover_native_macos_host_sdks()
+        if (
+            sys.platform == "darwin"
+            and not local_sdk_path.strip()
+            and not sdk_archive_url.strip()
+            and not skip_sdk
+            and sdk_mode != "minimal-stubs"
+        )
+        else None
+    )
     enforce_apple_sdk_license(
         accept_license,
-        local_sdk_path,
+        str(native_macos_sdks.sdk_path) if native_macos_sdks is not None else local_sdk_path,
         skip_sdk=skip_sdk,
         sdk_mode=sdk_mode,
         sdk_archive_url=sdk_archive_url,
@@ -193,6 +205,8 @@ def run_setup() -> dict[str, str]:
     dmg_path = install_libdmg_hfsplus(
         tool_cache_dir=tool_cache_dir, work_dir=work_dir
     )
+    if enable_ios or enable_all_apple_sdks:
+        install_ikernel_arm64(tool_cache_dir=tool_cache_dir, work_dir=work_dir)
 
     brew_arm64: Path | None = None
     brew_x64: Path | None = None
@@ -533,6 +547,17 @@ def main(argv: list[str] | None = None) -> int:
         mod = importlib.import_module("src.unity_apple_builder")
         mod.run()
         return 0
+    if mode == "build-lean-rust":
+        mod = importlib.import_module("src.lean_rust_action")
+        mod.run()
+        return 0
+    if mode == "build-polyglot":
+        mod = importlib.import_module("src.polyglot_apple_builder")
+        mod.run()
+        return 0
+    if mode == "verify-polyglot-oss":
+        mod = importlib.import_module("src.verify_polyglot_real_projects")
+        return int(mod.main(args[1:]))
     if mode == "build-godot-apple":
         mod = importlib.import_module("src.godot_apple_builder")
         mod.run()

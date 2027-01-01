@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -447,6 +448,22 @@ def install_rcodesign(
     host = detect_host_environment()
     is_win = host.is_windows if windows is None else windows
     resolved_arch = arch or get_host_arch()
+    if not is_win and sys.platform == "darwin" and not host.is_ashell:
+        override = os.environ.get("RCODESIGN_PATH", "").strip()
+        if override and Path(override).is_file():
+            log_info(f"Using explicit macOS rcodesign via RCODESIGN_PATH: {override}")
+            return Path(override)
+        host_rc = shutil.which("rcodesign")
+        if host_rc and Path(host_rc).is_file():
+            log_info(f"Using pre-installed macOS rcodesign on PATH: {host_rc}")
+            return Path(host_rc)
+        cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)
+        macos_rc_dir = cache_root / "rcodesign" / "macos" / resolved_arch / "bin"
+        log_info(
+            "Native macOS host detected: skipping Linux ELF rcodesign download; "
+            "using built-in pure-Rust `apple-cross-core codesign` shim."
+        )
+        return _write_harmonyos_rcodesign_shim(macos_rc_dir)
     if not is_win and host.is_ashell:
         cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)
         wasi_bin_dir = cache_root / "rcodesign" / "ios-ashell-wasi" / "bin"
@@ -2229,3 +2246,92 @@ def install_rust_core(
     if built is not None:
         log_info(f"Using Rust acceleration core: {built}")
     return built
+def install_ikernel_arm64(
+    *,
+    tool_cache_dir: Path | None = None,
+    work_dir: Path | None = None,
+    write_github_files: bool = True,
+) -> Path | None:
+    """Discover or stage an ARM64 Linux `ikernel` Mach-O runner for official Darwin `gen_snapshot_arm64` (F52).
+
+    Non-fatal when unavailable offline: checks `IKERNEL_PATH`, `PATH`, tool-cache, and optional
+    dual-SHA256 verified `APPLE_CROSS_IKERNEL_URL` / companion release `ikernel-arm64`.
+    """
+    from src.host_adapter import detect_host_environment
+
+    host = detect_host_environment()
+    if not host.is_linux or host.is_termux or host.is_harmonyos or get_host_arch() != "aarch64":
+        return None
+
+    explicit = os.environ.get("IKERNEL_PATH", "").strip()
+    if explicit and Path(explicit).is_file():
+        p = Path(explicit).resolve()
+        ensure_executable([p])
+        if write_github_files:
+            append_github_env("IKERNEL_PATH", str(p))
+            append_github_path(p.parent)
+        return p
+
+    on_path = which_linux_tool("ikernel") or shutil.which("ikernel")
+    if on_path and Path(on_path).is_file():
+        p = Path(on_path).resolve()
+        ensure_executable([p])
+        if write_github_files:
+            append_github_env("IKERNEL_PATH", str(p))
+        return p
+
+    cache_root = _resolve_tool_cache(tool_cache_dir, work_dir)
+    bin_dir = cache_root / "ikernel" / "aarch64" / "bin"
+    cached_bin = bin_dir / "ikernel"
+    if cached_bin.is_file():
+        ensure_executable([cached_bin])
+        os.environ["IKERNEL_PATH"] = str(cached_bin)
+        if write_github_files:
+            append_github_env("IKERNEL_PATH", str(cached_bin))
+            append_github_path(bin_dir)
+        return cached_bin
+
+    custom_url = os.environ.get("APPLE_CROSS_IKERNEL_URL", "").strip()
+    custom_sha = os.environ.get("APPLE_CROSS_IKERNEL_SHA256", "").strip().lower()
+    repo_slug = (
+        os.environ.get("APPLE_CROSS_GEN_SNAPSHOT_REPO", "").strip()
+        or "ShintoKosei/apple-cross-action"
+    )
+    if not custom_url and repo_slug.lower() in ("none", "off", "disabled"):
+        return None
+
+    try:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        expected_sha = custom_sha
+        dl_url = custom_url
+        if not dl_url:
+            sums_url = f"https://github.com/{repo_slug}/releases/download/ikernel-arm64/SHA256SUMS.txt"
+            with http_request_with_retry(sums_url, timeout=10.0, max_retries=1) as resp:
+                sums_txt = resp.read().decode("utf-8", errors="replace")
+            for raw_ln in sums_txt.splitlines():
+                parts = raw_ln.strip().split()
+                if len(parts) >= 2 and len(parts[0]) == 64 and parts[1].lstrip("*") in (
+                    "ikernel-linux-aarch64",
+                    "ikernel",
+                ):
+                    expected_sha = parts[0].lower()
+                    dl_url = f"https://github.com/{repo_slug}/releases/download/ikernel-arm64/{parts[1].lstrip('*')}"
+                    break
+        if not dl_url or not expected_sha:
+            return None
+        download_file(dl_url, cached_bin, expected_sha256=expected_sha)
+        verify_sha256(cached_bin, expected_sha)
+        ensure_executable([cached_bin])
+        os.environ["IKERNEL_PATH"] = str(cached_bin)
+        cur_path = os.environ.get("PATH", "")
+        if str(bin_dir) not in cur_path.split(os.pathsep):
+            os.environ["PATH"] = f"{bin_dir}{os.pathsep}{cur_path}" if cur_path else str(bin_dir)
+        if write_github_files:
+            append_github_env("IKERNEL_PATH", str(cached_bin))
+            append_github_path(bin_dir)
+        log_info(f"Staged verified Linux ARM64 ikernel Mach-O runner: {cached_bin}")
+        return cached_bin
+    except Exception as exc:
+        log_info(f"Optional Linux ARM64 ikernel prebuilt not staged ({exc}); companion Linux gen_snapshot remains active.")
+        cached_bin.unlink(missing_ok=True)
+        return None

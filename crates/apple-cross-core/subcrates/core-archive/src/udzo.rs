@@ -12,7 +12,8 @@
 use core_macho::constants::build_rayon_pool;
 use core_macho::constants::safe_process_id;
 use crc32fast::Hasher as Crc32Hasher;
-use flate2::write::ZlibEncoder;
+use core_macho::gpu_runtime::{GpuBackendPref, GpuEngine};
+use flate2::write::DeflateEncoder;
 use flate2::Compression;
 #[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
@@ -489,7 +490,15 @@ pub fn compress_sector_source_to_udzo<S: IsoSectorSource>(
         }
     }
 
-    let level = Compression::new(compression_level.clamp(1, 9));
+    let clamped_lvl = compression_level.clamp(1, 9);
+    let level = Compression::new(clamped_lvl);
+    // Exact RFC-1950 2-byte zlib header (`CMF = 0x78`, `(0x7800 | FLG) % 31 == 0`)
+    let zlib_hdr: [u8; 2] = match clamped_lvl {
+        0..=1 => [0x78, 0x01],
+        2..=5 => [0x78, 0x5E],
+        6 => [0x78, 0x9C],
+        _ => [0x78, 0xDA],
+    };
 
     struct EncodedRun {
         is_zero: bool,
@@ -499,13 +508,61 @@ pub fn compress_sector_source_to_udzo<S: IsoSectorSource>(
         compressed: Option<(Vec<u8>, Crc32Hasher)>,
     }
 
+    // Stage 2B GPU Acceleration: Parallel read of non-zero 1 MiB UDZO windows + single-dispatch
+    // Hardware GPU Kernel #7 (`gpu_udzo_adler32_chunks`) computing exact RFC-1950 Adler-32 trailers!
+    let mut zlib_plan_indices: Vec<usize> = Vec::new();
+    let mut total_zlib_raw_bytes = 0usize;
+    for (p_idx, r) in planned.iter().enumerate() {
+        if let PlannedRun::Zlib { count_iso, .. } = *r {
+            let bl = count_iso * ISO_SECTOR_SIZE;
+            // Cap single contiguous GPU staging slab at 64 MiB so giant multi-GiB DMGs stay bounded in RAM
+            if total_zlib_raw_bytes + bl <= 64 * 1024 * 1024 {
+                zlib_plan_indices.push(p_idx);
+                total_zlib_raw_bytes += bl;
+            }
+        }
+    }
+
+    let mut preloaded_raw: Vec<Option<(Vec<u8>, u32)>> = (0..planned.len()).map(|_| None).collect();
+    if !zlib_plan_indices.is_empty() && total_zlib_raw_bytes > 0 {
+        let mut concat_slab = vec![0u8; total_zlib_raw_bytes];
+        let mut chunk_meta: Vec<[u32; 2]> = Vec::with_capacity(zlib_plan_indices.len());
+        let mut cursor = 0usize;
+        for &p_idx in &zlib_plan_indices {
+            if let PlannedRun::Zlib {
+                start_iso,
+                count_iso,
+            } = planned[p_idx]
+            {
+                let bl = count_iso * ISO_SECTOR_SIZE;
+                source.read_iso_range(start_iso, count_iso, &mut concat_slab[cursor..cursor + bl])?;
+                chunk_meta.push([cursor as u32, bl as u32]);
+                cursor += bl;
+            }
+        }
+        let (adler_out, _gpu_be) = GpuEngine::global().udzo_adler32_chunks(
+            &concat_slab,
+            &chunk_meta,
+            GpuBackendPref::from_env(),
+        );
+        for (k, &p_idx) in zlib_plan_indices.iter().enumerate() {
+            let [off_u, len_u] = chunk_meta[k];
+            let adler32 = adler_out[k][0];
+            let slice = concat_slab[off_u as usize..(off_u + len_u) as usize].to_vec();
+            preloaded_raw[p_idx] = Some((slice, adler32));
+        }
+    }
+
     let encode_runs = || -> Result<Vec<EncodedRun>, String> {
+        type PlannedZipItem = (PlannedRun, Option<(Vec<u8>, u32)>);
+        let zipped: Vec<PlannedZipItem> =
+            planned.into_iter().zip(preloaded_raw).collect();
         #[cfg(not(target_arch = "wasm32"))]
-        let plan_iter = planned.into_par_iter();
+        let plan_iter = zipped.into_par_iter();
         #[cfg(target_arch = "wasm32")]
-        let plan_iter = planned.into_iter();
+        let plan_iter = zipped.into_iter();
         plan_iter
-            .map(|run| match run {
+            .map(|(run, pre_opt)| match run {
                 PlannedRun::Zero {
                     start_iso,
                     count_iso,
@@ -524,20 +581,32 @@ pub fn compress_sector_source_to_udzo<S: IsoSectorSource>(
                     count_iso,
                 } => {
                     let byte_len = count_iso * ISO_SECTOR_SIZE;
-                    let mut raw_buf = vec![0u8; byte_len];
-                    source.read_iso_range(start_iso, count_iso, &mut raw_buf)?;
+                    let (raw_buf, adler32) = if let Some(pair) = pre_opt {
+                        pair
+                    } else {
+                        let mut rb = vec![0u8; byte_len];
+                        source.read_iso_range(start_iso, count_iso, &mut rb)?;
+                        let ad = core_macho::gpu_runtime::cpu_udzo_adler32_chunks(
+                            &rb,
+                            &[[0, byte_len as u32]],
+                        )[0][0];
+                        (rb, ad)
+                    };
 
                     let mut raw_crc = Crc32Hasher::new();
                     raw_crc.update(&raw_buf);
 
-                    let mut encoder =
-                        ZlibEncoder::new(Vec::with_capacity(byte_len / 2 + 64), level);
+                    let mut out_z = Vec::with_capacity(byte_len / 2 + 64);
+                    out_z.extend_from_slice(&zlib_hdr);
+                    let mut encoder = DeflateEncoder::new(out_z, level);
                     encoder
                         .write_all(&raw_buf)
-                        .map_err(|e| format!("zlib write error: {e}"))?;
-                    let compressed = encoder
+                        .map_err(|e| format!("deflate write error: {e}"))?;
+                    let mut compressed = encoder
                         .finish()
-                        .map_err(|e| format!("zlib finish error: {e}"))?;
+                        .map_err(|e| format!("deflate finish error: {e}"))?;
+                    compressed.extend_from_slice(&adler32.to_be_bytes());
+
                     let mut comp_crc = Crc32Hasher::new();
                     comp_crc.update(&compressed);
 

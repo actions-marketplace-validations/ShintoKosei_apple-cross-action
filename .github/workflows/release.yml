@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v1.0.0)"
+        description: "Release tag to publish (e.g. v3.0.1)"
         required: true
         type: string
+      promote-floating-tag:
+        description: "Atomically update floating major tag (@v2 / @v3) after HTTP 200 & 4 Canaries (incl. macos-15 Metal 3.1 GPU) pass"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -19,15 +24,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Verify, Publish Release & Update Floating Tag
+  meta:
+    name: Resolve Release Tag & Pre-Flight Contract Gate
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.info.outputs.tag }}
+      floating: ${{ steps.info.outputs.floating }}
+      promote: ${{ steps.info.outputs.promote }}
     steps:
       - name: Resolve target release tag
-        id: meta
+        id: info
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PROMOTE: ${{ inputs.promote-floating-tag }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           TAG="${INPUT_TAG:-$REF_NAME}"
@@ -41,86 +51,406 @@ jobs:
           else
             FLOATING="v${MAJOR}"
           fi
+          PROMOTE="${INPUT_PROMOTE:-true}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "floating=${FLOATING}" >> "$GITHUB_OUTPUT"
+          echo "promote=${PROMOTE}" >> "$GITHUB_OUTPUT"
 
+  build-matrix:
+    name: Saturated Parallel Core Build (${{ matrix.asset_name }})
+    needs: meta
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset_name: apple-cross-core-linux-x86_64
+            bin_name: apple-cross-core
+            build_wasi: "true"
+            run_full_gates: "true"
+          - os: ubuntu-24.04-arm
+            asset_name: apple-cross-core-linux-arm64
+            bin_name: apple-cross-core
+            build_wasi: "false"
+            run_full_gates: "false"
+          - os: windows-latest
+            asset_name: apple-cross-core-windows-x86_64.exe
+            bin_name: apple-cross-core.exe
+            build_wasi: "false"
+            run_full_gates: "false"
+          - os: windows-11-arm
+            asset_name: apple-cross-core-windows-arm64.exe
+            bin_name: apple-cross-core.exe
+            build_wasi: "false"
+            run_full_gates: "false"
+          - os: macos-15
+            asset_name: apple-cross-core-macos-arm64
+            bin_name: apple-cross-core
+            build_wasi: "false"
+            run_full_gates: "false"
+    steps:
       - name: Checkout release tag
         uses: actions/checkout@v7
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: ${{ needs.meta.outputs.tag }}
           fetch-depth: 0
 
-      - name: Setup Python 3.14
+      - name: Install Rust 1.101.0 toolchain
+        uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          targets: ${{ matrix.build_wasi == 'true' && 'wasm32-wasip1' || '' }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/apple-cross-core
+          key: release-${{ matrix.asset_name }}
+
+      - name: Build & test portable release apple-cross-core
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+          cargo test --workspace --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+          mkdir -p release-assets
+          cp "crates/apple-cross-core/target/release/${{ matrix.bin_name }}" "release-assets/${{ matrix.asset_name }}"
+          "./release-assets/${{ matrix.asset_name }}" runner-probe
+
+      - name: Build optimized apple-cross-core.wasm (+simd128,+bulk-memory) & run 6-Gate Contract Audit
+        if: matrix.run_full_gates == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-C target-feature=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint -C codegen-units=1" \
+            cargo build --release --locked --target wasm32-wasip1 --manifest-path crates/apple-cross-core/Cargo.toml
+          cp crates/apple-cross-core/target/wasm32-wasip1/release/apple-cross-core.wasm release-assets/apple-cross-core.wasm
+
+      - name: Setup Python 3.14 & Node.js 24 for full pre-release verification
+        if: matrix.run_full_gates == 'true'
         uses: actions/setup-python@v7
         with:
           python-version: "3.14"
 
-      - name: Setup Node.js 24
+      - name: Setup Node.js 24 LTS
+        if: matrix.run_full_gates == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: "24"
 
-      - name: Install Rust 1.101.0 toolchain
-        uses: dtolnay/rust-toolchain@1.101.0
-
-      - name: Run pre-release verification suite
+      - name: Run Pure-Rust 6-Gate Contract Check & Full pytest Suite
+        if: matrix.run_full_gates == 'true'
+        shell: bash
         run: |
-          cargo build --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
-          cargo test --workspace --release --locked --manifest-path crates/apple-cross-core/Cargo.toml
+          set -euo pipefail
+          ./release-assets/apple-cross-core-linux-x86_64 release-gate \
+            --target-tag "${{ needs.meta.outputs.tag }}" \
+            --floating-tag "${{ needs.meta.outputs.floating }}"
           python3 -m pip install --upgrade pytest Pillow pyyaml
-          APPLE_CROSS_RUST_CORE_BIN="$PWD/crates/apple-cross-core/target/release/apple-cross-core" pytest -q
+          APPLE_CROSS_RUST_CORE_BIN="$PWD/release-assets/apple-cross-core-linux-x86_64" pytest -q
           node --check dist/*.mjs
           bash -n bin/apple-cross bin/macos-cross scripts/install.sh
 
-      - name: Extract release notes from CHANGELOG.md
-        env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-        run: |
-          python3 - <<'PY'
-          import os
-          import re
-          import sys
-          from pathlib import Path
+      - name: Upload built release binary artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: asset-${{ matrix.asset_name }}
+          path: release-assets/*
+          if-no-files-found: error
 
+  publish-release:
+    name: Atomic Draft Upload -> Undraft -> HTTP 200 Asset Audit (Gate 4)
+    needs: [meta, build-matrix]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Download all matrix release assets
+        uses: actions/download-artifact@v7
+        with:
+          path: staged-raw
+          pattern: asset-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & extract CHANGELOG release notes
+        env:
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd staged-raw
+          chmod +x apple-cross-core-linux-x86_64
+          sha256sum apple-cross-core-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+          python3 - <<'PY'
+          import os, re, sys
+          from pathlib import Path
           tag = os.environ["RELEASE_TAG"]
           text = Path("CHANGELOG.md").read_text(encoding="utf-8")
-          pattern = re.compile(
-              rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
-              re.MULTILINE | re.DOTALL,
-          )
-          match = pattern.search(text)
-          if not match or not match.group(1).strip():
-              print(f"ERROR: Could not find section '## [{tag}]' in CHANGELOG.md", file=sys.stderr)
-              sys.exit(1)
-
-          notes_path = Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
-          notes_path.write_text(match.group(1).strip() + "\n", encoding="utf-8")
-          print(f"Extracted {notes_path.stat().st_size} bytes of release notes for {tag}")
+          m = re.search(rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(f"ERROR: Missing section '## [{tag}]' in CHANGELOG.md")
+          notes = m.group(1).strip()
+          if "### English" not in notes or "### 简体中文" not in notes:
+              sys.exit(f"ERROR: Section '## [{tag}]' in CHANGELOG.md must include both '### English' and '### 简体中文'")
+          en_idx = notes.index("### English")
+          zh_idx = notes.index("### 简体中文")
+          if en_idx >= zh_idx or not notes[en_idx + len("### English"):zh_idx].strip() or not notes[zh_idx + len("### 简体中文"):].strip():
+              sys.exit(f"ERROR: Section '## [{tag}]' must have non-empty '### English' followed by non-empty '### 简体中文'")
+          for banned in ("\u4e09\u7ea7\u706b\u7bad", "Three-Stage Roc" + "ket", "Roc" + "ket Stage", "Roc" + "ketCore", "Seals Un" + "locked", "\u7fa4\u8702", "\u7834\u58c1", "\u738b\u724c", "\u9632\u7ffb\u8f66"):
+              if banned in notes:
+                  sys.exit(f"ERROR: Forbidden colloquial/internal term {banned!r} detected in '## [{tag}]' release notes")
+          (Path(os.environ["RUNNER_TEMP"]) / "release-notes.md").write_text(notes + "\n", encoding="utf-8")
           PY
 
-      - name: Create or update GitHub Release (source-only, zero binary assets)
+      - name: Stage Draft Release -> Upload Assets -> Undraft -> Verify Anonymous HTTP 200
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
         run: |
+          set -euo pipefail
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release edit "$RELEASE_TAG" \
-              --title "$RELEASE_TAG" \
-              --notes-file "$NOTES_FILE"
+            gh release upload "$RELEASE_TAG" staged-raw/* --clobber
+            gh release edit "$RELEASE_TAG" --title "$RELEASE_TAG" --notes-file "$NOTES_FILE" --draft=false
           else
             gh release create "$RELEASE_TAG" \
+              --draft \
               --verify-tag \
               --title "$RELEASE_TAG" \
-              --notes-file "$NOTES_FILE"
+              --notes-file "$NOTES_FILE" \
+              staged-raw/*
+            gh release edit "$RELEASE_TAG" --draft=false
           fi
 
-      - name: Atomically update floating major tag
-        env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          FLOATING_TAG: ${{ steps.meta.outputs.floating }}
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          ./staged-raw/apple-cross-core-linux-x86_64 release-gate \
+            --target-tag "$RELEASE_TAG" \
+            --verify-remote-release \
+            --asset-url "${BASE_URL}/SHA256SUMS.txt" \
+            --asset-url "${BASE_URL}/apple-cross-core-linux-x86_64" \
+            --asset-url "${BASE_URL}/apple-cross-core-linux-arm64" \
+            --asset-url "${BASE_URL}/apple-cross-core-windows-x86_64.exe" \
+            --asset-url "${BASE_URL}/apple-cross-core-windows-arm64.exe" \
+            --asset-url "${BASE_URL}/apple-cross-core-macos-arm64" \
+            --asset-url "${BASE_URL}/apple-cross-core.wasm"
+
+  downstream-canaries:
+    name: Downstream Canary (${{ matrix.canary_name }})
+    needs: [meta, publish-release]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - canary_name: "A+C: Linux x86_64 Rust Darwin (arm64+x86_64, shim true/false) & Universal2 DMG 8-Gate"
+            os: ubuntu-24.04
+            mode: rust_and_dmg
+          - canary_name: "B: ARM64 Linux Go CGO Darwin arm64"
+            os: ubuntu-24.04-arm
+            mode: go_cgo_arm64
+          - canary_name: "D: macos-15 Zero-License-Flag + Apple Metal 3.1 UMA GPU + Live Darwin Exec"
+            os: macos-15
+            mode: macos_metal_zero_license
+    steps:
+      - name: Checkout exact release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      # --- Linux Cross-Compile Canaries (A, B, C) ---
+      - name: Install LLVM/Clang & ld64.lld (Linux runners)
+        if: runner.os == 'Linux'
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+
+      - name: Run actions/setup on minimal-stubs SDK (Linux runners)
+        if: runner.os == 'Linux'
+        uses: ./actions/setup
+        with:
+          sdk-mode: minimal-stubs
+          install-codesign-shim: "true"
+
+      - name: Setup Rust Darwin targets for Canary A & C
+        if: matrix.mode == 'rust_and_dmg'
+        uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Execute Canary A (shim=true & shim=false) + Canary C (package + verify)
+        if: matrix.mode == 'rust_and_dmg'
+        run: |
+          set -euo pipefail
+          "$APPLE_CROSS_RUST_CORE_BIN" release-gate \
+            --target-tag "${{ needs.meta.outputs.tag }}" \
+            --run-canaries \
+            --sdk-root "$SDKROOT"
+
+      - name: Setup Go for Canary B (openvandra / awsl-webadb mirror)
+        if: matrix.mode == 'go_cgo_arm64'
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.23"
+
+      - name: Execute Canary B — Go CGO GOOS=darwin GOARCH=arm64 on ubuntu-24.04-arm
+        if: matrix.mode == 'go_cgo_arm64'
+        run: |
+          set -euo pipefail
+          "$APPLE_CROSS_RUST_CORE_BIN" release-gate \
+            --target-tag "${{ needs.meta.outputs.tag }}" \
+            --run-canaries \
+            --sdk-root "$SDKROOT"
+
+      # --- Canary D: Native macos-15 Zero-License-Flag + Apple Metal 3.1 UMA Hardware GPU ---
+      - name: Canary D.1 — Run actions/setup on macos-15 WITHOUT accept-apple-sdk-license
+        if: matrix.mode == 'macos_metal_zero_license'
+        id: mac_setup
+        uses: ./actions/setup
+        with:
+          enable-ios: "true"
+
+      - name: Canary D.2 — Assert 0-Download Native Xcode SDK Reuse & Live Metal 3.1 UMA Hardware GPU
+        if: matrix.mode == 'macos_metal_zero_license'
+        shell: bash
+        env:
+          SETUP_SDK_PATH: ${{ steps.mac_setup.outputs.sdk-path }}
+          SETUP_IOS_SDK_PATH: ${{ steps.mac_setup.outputs.ios-sdk-path }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+
+          sdk_p = Path(os.environ["SETUP_SDK_PATH"])
+          ios_p = Path(os.environ["SETUP_IOS_SDK_PATH"])
+          core_bin = Path(os.environ["APPLE_CROSS_RUST_CORE_BIN"])
+          assert core_bin.is_file(), f"Missing APPLE_CROSS_RUST_CORE_BIN: {core_bin}"
+          assert sdk_p.is_dir(), f"MacOSX SDK dir missing: {sdk_p}"
+          assert ios_p.is_dir(), f"iPhoneOS SDK dir missing: {ios_p}"
+          assert str(sdk_p).startswith(("/Applications/Xcode", "/Library/Developer/CommandLineTools")), (
+              f"Expected native pre-installed Xcode/CLT SDK reuse (0 B CDN download), got: {sdk_p}"
+          )
+
+          scrub_manifest = os.environ.get("MACOS_CROSS_SCRUB_MANIFEST", "")
+          if scrub_manifest and Path(scrub_manifest).is_file():
+              scrub_txt = Path(scrub_manifest).read_text(encoding="utf-8")
+              assert "/Applications/Xcode" not in scrub_txt, "System Xcode.app must NEVER be registered for teardown scrub!"
+
+          probe = json.loads(subprocess.check_output([str(core_bin), "runner-probe"], text=True))
+          print(json.dumps(probe, indent=2))
+          assert probe["ok"] is True
+          assert probe["host_os"] == "macos" and probe["host_arch"] == "aarch64"
+          assert probe["gpu_tier"] == "hardware-metal-uma", f"Expected hardware-metal-uma, got {probe['gpu_tier']}"
+          assert probe["hardware_gpu_acceleration_active"] is True
+          assert probe["active_compute_backend"] == "metal"
+          assert probe["gpu_probe"]["metal_available"] is True
+          assert probe["gpu_probe"]["metal_is_unified_memory"] is True, "Expected Apple Silicon Metal 3.1 Zero-Copy UMA!"
+          PY
+
+          "$APPLE_CROSS_RUST_CORE_BIN" shader-matrix --run-self-test
+
+      - name: Canary D.3 — Metal 3.1 GPU Compile + Zero-lld Universal2 Link + Native Darwin Execution
+        if: matrix.mode == 'macos_metal_zero_license'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          cat > build/canary_metal.c <<'EOF'
+          extern int puts(const char *);
+          int main(void) {
+              puts("METAL_3_1_UMA_CANARY_OK");
+              return 0;
+          }
+          EOF
+
+          # 1. Hardware Metal 3.1 GPU compile + Zero-lld in-memory Universal2 link & pure-Rust codesign
+          "$APPLE_CROSS_RUST_CORE_BIN" gpu-compile \
+            --gpu-backend metal \
+            --input build/canary_metal.c \
+            --output build/canary_arm64.o
+          "$CC_x86_64_apple_darwin" -O2 -c build/canary_metal.c -o build/canary_x64.o
+          "$APPLE_CROSS_RUST_CORE_BIN" gpu-direct-link \
+            --input build/canary_arm64.o \
+            --x86-64-input build/canary_x64.o \
+            --universal \
+            --output build/MacMetalCanary_fat
+
+          # Live native execution on macos-15 Darwin kernel + Apple's own /usr/bin/codesign strict verification!
+          OUT_MSG="$(./build/MacMetalCanary_fat)"
+          test "$OUT_MSG" = "METAL_3_1_UMA_CANARY_OK"
+          /usr/bin/codesign --verify --deep --strict --verbose=2 build/MacMetalCanary_fat
+
+          # 2. Standard setup@v2 $CC_* wrappers (Apple Clang + native ld_prime + __unwind_info) for Universal2 DMG
+          "$CC_aarch64_apple_darwin" -O2 -funwind-tables build/canary_metal.c -o build/MacMetalCanary_arm64
+          "$CC_x86_64_apple_darwin" -O2 -funwind-tables build/canary_metal.c -o build/MacMetalCanary_x64
+          test "$(./build/MacMetalCanary_arm64)" = "METAL_3_1_UMA_CANARY_OK"
+
+      - name: Canary D.4 — Package Mountless SIMD UDZO .dmg on macos-15 (Zero hdiutil / Zero Keychain)
+        if: matrix.mode == 'macos_metal_zero_license'
+        id: mac_pkg
+        uses: ./actions/package
+        with:
+          app-name: MacMetalCanary
+          bundle-id: com.applecross.macmetalcanary
+          version: "3.0.1"
+          arm64-binary: build/MacMetalCanary_arm64
+          x64-binary: build/MacMetalCanary_x64
+          universal: "true"
+          build-dmg: "true"
+
+      - name: Canary D.5 — 8-Gate Mountless Deep Audit + Native Apple DiskImages2 Header Validation
+        if: matrix.mode == 'macos_metal_zero_license'
+        uses: ./actions/verify
+        with:
+          path: ${{ steps.mac_pkg.outputs.dmg-path }}
+          arches: "arm64,x86_64"
+          require-signed: "true"
+
+      - name: Canary D.6 — Verify pure-Rust UDZO .dmg with Apple native hdiutil imageinfo
+        if: matrix.mode == 'macos_metal_zero_license'
+        shell: bash
+        run: |
+          set -euo pipefail
+          hdiutil imageinfo "${{ steps.mac_pkg.outputs.dmg-path }}" | grep -E "Format: UDZO|Checksum Type"
+
+  promote-floating-tag:
+    name: Atomically Switch Floating @${{ needs.meta.outputs.floating }} Tag (Gate 6)
+    needs: [meta, publish-release, downstream-canaries]
+    if: needs.meta.outputs.promote == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository with full tags
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Download verified Linux x86_64 apple-cross-core
+        uses: actions/download-artifact@v7
+        with:
+          name: asset-apple-cross-core-linux-x86_64
+          path: ./gate-bin
+
+      - name: Run Gate 6 Atomic Floating Tag Promotion
+        env:
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          FLOATING_TAG: ${{ needs.meta.outputs.floating }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gate-bin/apple-cross-core-linux-x86_64
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -fa "$FLOATING_TAG" -m "Floating $FLOATING_TAG tag (-> $RELEASE_TAG)" "${RELEASE_TAG}^{commit}"
-          git push origin "refs/tags/${FLOATING_TAG}" --force
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          ./gate-bin/apple-cross-core-linux-x86_64 release-gate \
+            --target-tag "$RELEASE_TAG" \
+            --verify-remote-release \
+            --asset-url "${BASE_URL}/SHA256SUMS.txt" \
+            --asset-url "${BASE_URL}/apple-cross-core-macos-arm64" \
+            --asset-url "${BASE_URL}/apple-cross-core.wasm" \
+            --promote-floating "$FLOATING_TAG"

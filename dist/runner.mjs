@@ -1,4 +1,10 @@
 import { spawnSync } from "node:child_process";
+import module from "node:module";
+try {
+  module.enableCompileCache?.();
+} catch {
+  // Node < 22.8 fallback.
+}
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +15,33 @@ const __dirname = path.dirname(__filename);
 
 export const REPO_ROOT = path.resolve(__dirname, "..");
 export const DEFAULT_HARMONYBREW_ROOT = "/storage/Users/currentUser/.harmonybrew";
+
+/**
+ * Resolve normalized prebuilt `apple-cross-core` release asset name across Windows (x86_64/ARM64),
+ * Linux (x86_64/ARM64/LoongArch64/RISC-V 64), Android (ARM64/x86_64), and macOS (ARM64/x86_64).
+ */
+export function resolvePrebuiltCoreAssetName(platform = process.platform, arch = process.arch, env = process.env) {
+  const a = String(arch || "").toLowerCase();
+  if (platform === "win32") {
+    if (a === "arm64" || a === "aarch64") return "apple-cross-core-windows-arm64.exe";
+    if (a === "x64" || a === "x86_64") return "apple-cross-core-windows-x86_64.exe";
+  }
+  if (platform === "darwin") {
+    if (a === "arm64" || a === "aarch64") return "apple-cross-core-macos-arm64";
+    if (a === "x64" || a === "x86_64") return "apple-cross-core-macos-x86_64";
+  }
+  if (platform === "android" || env.ANDROID_ROOT || env.TERMUX_VERSION) {
+    if (a === "x64" || a === "x86_64") return "apple-cross-core-android-x86_64";
+    if (a === "arm64" || a === "aarch64") return "apple-cross-core-android-arm64";
+  }
+  if (platform === "linux") {
+    if (a === "x64" || a === "x86_64") return "apple-cross-core-linux-x86_64";
+    if (a === "arm64" || a === "aarch64") return "apple-cross-core-linux-arm64";
+    if (a === "loong64" || a === "loongarch64") return "apple-cross-core-linux-loongarch64";
+    if (a === "riscv64") return "apple-cross-core-linux-riscv64";
+  }
+  return null;
+}
 
 /**
  * Detect whether the current runtime is HarmonyOS / OpenHarmony (ohos-musl).
@@ -190,27 +223,90 @@ export function registerScrubPath(targetPath, env = process.env) {
   }
 }
 
+function parsePython3Minor(versionOutput) {
+  const m = /Python\s+3\.(\d+)/i.exec(versionOutput || "");
+  return m ? Number.parseInt(m[1], 10) : -1;
+}
+
 /**
- * Locate a working Python 3 interpreter, preferring python3 and falling back
- * to python (e.g. on Windows runners where python3 may be unavailable or a stub).
+ * Locate a working Python 3 interpreter, preferring Python >= 3.10 across
+ * macOS Homebrew / hostedtoolcache / PATH before falling back to system
+ * `/usr/bin/python3` (which is Xcode Python 3.9 on macos-15 runners).
  */
 export function findPythonExecutable(env = process.env) {
   const candidates = [];
+  const pushUnique = (cand) => {
+    const c = String(cand || "").trim();
+    if (c && !candidates.includes(c)) {
+      candidates.push(c);
+    }
+  };
   if (env.MACOS_CROSS_PYTHON && env.MACOS_CROSS_PYTHON.trim()) {
-    candidates.push(env.MACOS_CROSS_PYTHON.trim());
+    pushUnique(env.MACOS_CROSS_PYTHON);
   }
   if (isHarmonyOs(env)) {
     for (const hbRoot of getHarmonybrewRoots(env)) {
       for (const leaf of ["bin/python3", "bin/python"]) {
         const hbPy = path.join(hbRoot, leaf);
         if (fs.existsSync(hbPy)) {
-          candidates.push(hbPy);
+          pushUnique(hbPy);
         }
       }
     }
   }
-  candidates.push("python3", "python");
+  if (process.platform !== "win32") {
+    const pyLoc = String(env.pythonLocation || "").trim();
+    if (pyLoc) {
+      const setupPy = path.join(pyLoc, "bin", "python3");
+      try {
+        if (fs.statSync(setupPy).size > 0) {
+          fs.accessSync(setupPy, fs.constants.X_OK);
+          pushUnique(setupPy);
+        }
+      } catch {
+        // Fall through.
+      }
+    }
+    if (process.platform === "darwin") {
+      for (const macPy of [
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+      ]) {
+        try {
+          if (fs.statSync(macPy).size > 0) {
+            fs.accessSync(macPy, fs.constants.X_OK);
+            pushUnique(macPy);
+          }
+        } catch {
+          // Fall through.
+        }
+      }
+      pushUnique("python3");
+      pushUnique("python");
+      if (fs.existsSync("/usr/bin/python3")) {
+        pushUnique("/usr/bin/python3");
+      }
+    } else {
+      pushUnique("python3");
+      for (const posixPy of ["/usr/bin/python3", "/usr/local/bin/python3"]) {
+        try {
+          if (fs.statSync(posixPy).size > 0) {
+            fs.accessSync(posixPy, fs.constants.X_OK);
+            pushUnique(posixPy);
+          }
+        } catch {
+          // Fall through.
+        }
+      }
+      pushUnique("python");
+    }
+  } else {
+    pushUnique("python3");
+    pushUnique("python");
+  }
 
+  let fallbackPy3 = null;
   for (const candidate of candidates) {
     try {
       const probe = spawnSync(candidate, ["--version"], {
@@ -221,15 +317,19 @@ export function findPythonExecutable(env = process.env) {
       });
       if (probe.status === 0) {
         const versionOutput = `${probe.stdout || ""} ${probe.stderr || ""}`;
-        if (/Python\s+3\./i.test(versionOutput)) {
+        const minor = parsePython3Minor(versionOutput);
+        if (minor >= 10) {
           return candidate;
+        }
+        if (minor >= 0 && !fallbackPy3) {
+          fallbackPy3 = candidate;
         }
       }
     } catch {
       // Try next candidate.
     }
   }
-  return process.platform === "win32" ? "python" : "python3";
+  return fallbackPy3 || (process.platform === "win32" ? "python" : "python3");
 }
 
 /**
@@ -271,6 +371,9 @@ export function runMode(mode, extraArgs = []) {
   }
 
   const pythonExe = findPythonExecutable(env);
+  if (!env.MACOS_CROSS_PYTHON && path.isAbsolute(pythonExe)) {
+    env.MACOS_CROSS_PYTHON = pythonExe;
+  }
   const result = spawnSync(pythonExe, ["-m", "src.cli", mode, ...extraArgs], {
     cwd: process.cwd(),
     env,

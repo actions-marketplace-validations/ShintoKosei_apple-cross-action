@@ -160,6 +160,7 @@ def align_thin_macho64_linkedit_stroff(data: bytes) -> tuple[bytes, bool]:
     codesig_pos: int | None = None
     cs_off = 0
     cs_size = 0
+    build_platform: int | None = None
 
     # Each entry: [field_pos, is_u64, offset_val, byte_size, kind]
     table_refs: list[list[Any]] = []
@@ -236,9 +237,16 @@ def align_thin_macho64_linkedit_stroff(data: bytes) -> tuple[bytes, bool]:
             n_off, n_sz = struct.unpack_from(f"{endian}QQ", data, pos + 24)
             table_refs.append([pos + 24, True, n_off, n_sz, "note"])
 
+        elif cmd == 0x32 and cmdsize >= 24:
+            build_platform = struct.unpack_from(f"{endian}I", data, pos + 8)[0]
+
+        elif build_platform is None and cmd in (0x24, 0x25, 0x2F, 0x30) and cmdsize >= 16:
+            build_platform = {0x24: 1, 0x25: 2, 0x2F: 3, 0x30: 4}[cmd]
+
         pos += cmdsize
 
-    if symtab_pos is None or strsize == 0 or stroff == 0 or (stroff % 8) == 0:
+    required_stroff_align = 4 if build_platform == 1 else 8
+    if symtab_pos is None or strsize == 0 or stroff == 0 or (stroff % required_stroff_align) == 0:
         return data, False
 
     if linkedit_pos is None:

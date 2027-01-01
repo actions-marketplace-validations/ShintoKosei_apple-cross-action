@@ -313,18 +313,57 @@ def normalize_targets(raw_targets: str | Sequence[str]) -> list[str]:
     return normalized
 
 
-def validate_host_arch(host_arch: str | None = None) -> str:
-    """Assert host architecture is x86_64 because JetBrains only publishes linux-x86_64 K/N."""
+def detect_arm64_kmp_bridge(environ: Mapping[str, str] | None = None) -> tuple[str, str] | None:
+    """Detect an opt-in or pre-staged ARM64 KMP execution bridge (`LINUX_ARM64` + box64/qemu-x86_64/bitcode)
+    for Android Termux, HarmonyOS 7, and `ubuntu-24.04-arm`.
+    """
+    env = os.environ if environ is None else environ
+    native_arm = env.get("KONAN_ARM64_HOME", "").strip()
+    if native_arm and Path(native_arm).is_dir():
+        return ("native-arm64", native_arm)
+
+    raw = env.get("APPLE_CROSS_KMP_ARM64_BRIDGE", "").strip()
+    if not raw or raw.lower() in ("0", "false", "no", "off"):
+        return None
+
+    low = raw.lower()
+    if low in ("bitcode", "mobile-bridge"):
+        return ("bitcode", "mobile-bridge")
+    if Path(raw).is_file():
+        return ("custom-translator", raw)
+
+    for cand in ("box64", "qemu-x86_64-static", "qemu-x86_64"):
+        if low in ("1", "true", "yes", "on", "auto", cand):
+            hit = which_linux_tool(cand, path=env.get("PATH"))
+            if hit:
+                return (cand, hit)
+    if low in ("1", "true", "yes", "on", "auto", "box64", "qemu-x86_64"):
+        return ("hybrid-bridge", low)
+    return None
+
+
+def validate_host_arch(
+    host_arch: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Validate host architecture (`x86_64` directly, or `aarch64` when ARM64 KMP Bridge is active)."""
     arch = get_host_arch() if host_arch is None else host_arch.strip().lower()
     if arch in ("arm64", "aarch64"):
         arch = "aarch64"
+    if arch == "aarch64":
+        bridge = detect_arm64_kmp_bridge(environ)
+        if bridge is not None:
+            log_info(
+                f"ARM64 KMP Bridge active ({bridge[0]} -> {bridge[1]}): unlocking LINUX_ARM64 + native aarch64 ld64.lld."
+            )
+            return "aarch64"
     if arch != "x86_64":
         raise RuntimeError(
-            f"Unsupported host architecture {arch!r} for setup-kotlin-native. "
-            "JetBrains currently publishes only kotlin-native-prebuilt-linux-x86_64 "
-            "(no linux-aarch64 Kotlin/Native compiler exists). "
-            "Run Kotlin/Native / KMP jobs on `runs-on: ubuntu-24.04` "
-            "(non-KMP actions/setup, actions/package, and actions/verify remain first-class on ubuntu-24.04-arm)."
+            f"Unsupported host architecture {arch!r} for setup-kotlin-native without ARM64 KMP Bridge. "
+            "JetBrains currently publishes only kotlin-native-prebuilt-linux-x86_64. "
+            "Set `APPLE_CROSS_KMP_ARM64_BRIDGE=1` (with `box64` / `qemu-x86_64` or `apple-cross mobile-bridge --recipe kmp`) "
+            "on Android Termux / HarmonyOS 7 / `ubuntu-24.04-arm`, or run on `runs-on: ubuntu-24.04`."
         )
     return arch
 
@@ -385,8 +424,13 @@ def fetch_upstream_sources(kotlin_version: str, dest_dir: Path) -> dict[str, Pat
     return paths
 
 
-def patch_host_manager_kt(source: str, targets: Sequence[str]) -> str:
-    """Patch HostManager.kt to unlock requested Apple targets ONLY on LINUX_X64.
+def patch_host_manager_kt(
+    source: str,
+    targets: Sequence[str],
+    *,
+    unlock_linux_arm64: bool = False,
+) -> str:
+    """Patch HostManager.kt to unlock requested Apple targets on LINUX_X64 (and LINUX_ARM64 when ARM64 KMP Bridge is active).
 
     CRITICAL (P2pKit#614 safety): MINGW_X64 MUST remain untouched (`commonTargets`)
     so `enabledByHost.values.reduce(intersect)` still excludes Apple targets and
@@ -410,6 +454,15 @@ def patch_host_manager_kt(source: str, targets: Sequence[str]) -> str:
         source,
         count=1,
     )
+    if unlock_linux_arm64:
+        arm_pat = re.compile(
+            r"(?m)^([ \t]*)LINUX_ARM64\s+to\s+commonTargets\s*,[ \t]*$"
+        )
+        patched = arm_pat.sub(
+            rf"\1LINUX_ARM64 to commonTargets + {target_set_expr},",
+            patched,
+            count=1,
+        )
 
     # Verify MINGW_X64 remained strictly commonTargets (P2pKit#614 invariant).
     mingw_ok = re.search(
@@ -453,7 +506,7 @@ def patch_apple_kt(source: str) -> str:
         '                else -> System.getenv("SDKROOT")\n'
         "            }?.takeIf { it.isNotBlank() }\n"
         '            if (envSdk != null) return envSdk\n'
-        '            val propSdk = properties.getProperty("targetSysRoot.linux_x64-${target.name}")?.takeIf { it.isNotBlank() }\n'
+        '            val propSdk = (properties.getProperty("targetSysRoot.linux_arm64-${target.name}") ?: properties.getProperty("targetSysRoot.linux_x64-${target.name}"))?.takeIf { it.isNotBlank() }\n'
         '            if (propSdk != null && propSdk.startsWith("/")) return propSdk\n'
         '            error("Missing staged Apple SDK environment variable for $plat ($target). Set MACOSX_SDKROOT / IPHONEOS_SDKROOT / IPHONESIMULATOR_SDKROOT.")\n'
         "        }\n"
@@ -476,7 +529,7 @@ def patch_apple_kt(source: str) -> str:
         "        if (HostManager.hostIsLinux) {\n"
         '            val envTc = System.getenv("KONAN_APPLE_TOOLCHAIN")?.takeIf { it.isNotBlank() }\n'
         "            if (envTc != null) return envTc\n"
-        '            val propTc = properties.getProperty("targetToolchain.linux_x64-${target.name}")?.takeIf { it.isNotBlank() }\n'
+        '            val propTc = (properties.getProperty("targetToolchain.linux_arm64-${target.name}") ?: properties.getProperty("targetToolchain.linux_x64-${target.name}"))?.takeIf { it.isNotBlank() }\n'
         '            if (propTc != null && propTc.startsWith("/")) return propTc\n'
         '            return "/usr/lib/llvm-18"\n'
         "        }\n"
@@ -1334,6 +1387,48 @@ def stage_apple_linux_toolchain(
     return toolchain_dir
 
 
+def stage_arm64_konan_bridge(
+    konan_dist_dir: Path,
+    *,
+    bridge_kind: str = "box64",
+    bridge_bin: str = "box64",
+) -> dict[str, str]:
+    """Wrap `bin/run_konan` & `bin/konanc` on ARM64 Linux / Android Termux / HarmonyOS 7 so out-of-process
+    `konanc` executes cleanly via `box64`/`qemu-x86_64` while Mach-O linking (`ld64.lld`) runs 100% natively on `aarch64`.
+    """
+    bin_dir = konan_dist_dir / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    wrapped: list[str] = []
+    for name in ("run_konan", "konanc"):
+        orig = bin_dir / name
+        orig_saved = bin_dir / f".{name}.x86_64.orig"
+        if orig.is_file() and not orig_saved.is_file():
+            shutil.move(str(orig), str(orig_saved))
+        target_script = orig_saved if orig_saved.is_file() else orig
+        shim = (
+            "#!/usr/bin/env sh\n"
+            "set -eu\n"
+            "# Force out-of-process Konan execution so aarch64 Gradle JVM never dlopens x86_64 libllvmstubs.so\n"
+            "export KONAN_DISABLE_COMPILER_DAEMON=1\n"
+            f'if [ -n "${{APPLE_CROSS_X86_64_JAVA_HOME:-}}" ] && [ -x "${{APPLE_CROSS_X86_64_JAVA_HOME}}/bin/java" ]; then\n'
+            f'  export JAVA_HOME="${{APPLE_CROSS_X86_64_JAVA_HOME}}"\n'
+            "fi\n"
+            f'if command -v "{bridge_bin}" >/dev/null 2>&1; then\n'
+            f'  exec "{bridge_bin}" "{target_script}" "$@"\n'
+            "fi\n"
+            f'exec "{target_script}" "$@"\n'
+        )
+        orig.write_text(shim, encoding="utf-8", newline="\n")
+        ensure_executable([orig])
+        wrapped.append(str(orig))
+    return {
+        "bridge_kind": bridge_kind,
+        "bridge_bin": bridge_bin,
+        "disable_compiler_daemon": "true",
+        "wrapped_launchers": ",".join(wrapped),
+    }
+
+
 def update_konan_properties(
     konan_properties_path: Path,
     toolchain_dir: Path,
@@ -1369,18 +1464,21 @@ def update_konan_properties(
         KONAN_PROPS_BEGIN,
         "ignoreXcodeVersionCheck = true",
         f"additionalToolsDir.linux_x64 = {tc_posix}",
+        f"additionalToolsDir.linux_arm64 = {tc_posix}",
     ]
     for target in normalize_targets(targets):
-        lines.append(f"targetToolchain.linux_x64-{target} = {tc_posix}")
-        lines.append(f"additionalToolsDir.linux_x64-{target} = {tc_posix}")
-        lines.append(f"dependencies.linux_x64-{target} =")
-        lines.append(f"linker.linux_x64-{target} = {ld_posix}")
+        for host_key in ("linux_x64", "linux_arm64"):
+            lines.append(f"targetToolchain.{host_key}-{target} = {tc_posix}")
+            lines.append(f"additionalToolsDir.{host_key}-{target} = {tc_posix}")
+            lines.append(f"dependencies.{host_key}-{target} =")
+            lines.append(f"linker.{host_key}-{target} = {ld_posix}")
         os_min = macos_min if target.startswith("macos_") else ios_min
         lines.append(f"osVersionMin.{target} = {os_min}")
         if sdk_paths and sdk_paths.get(target):
             sdk_str = sdk_paths[target]
             lines.append(f"targetSysRoot.{target} = {sdk_str}")
             lines.append(f"targetSysRoot.linux_x64-{target} = {sdk_str}")
+            lines.append(f"targetSysRoot.linux_arm64-{target} = {sdk_str}")
             sdk_ver = _read_sdk_version(sdk_str, fallback=os_min)
             lines.append(f"sdkVersion.{target} = {sdk_ver}")
     lines.append(KONAN_PROPS_END)
@@ -1696,7 +1794,7 @@ def setup_kotlin_native(
     strict_drvfs: bool = False,
 ) -> dict[str, str]:
     """Configure Kotlin/Native Apple cross-compilation on Linux x86_64 (CI and local/WSL2)."""
-    validate_host_arch()
+    host_arch = validate_host_arch()
     normalized_targets = validate_version_and_targets(kotlin_version, compose_version, targets)
 
     resolved_sdk = (

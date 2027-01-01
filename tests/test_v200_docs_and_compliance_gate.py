@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 _CRATE_RS_PATH_RE = re.compile(r"\b(crates/apple-cross-core/[A-Za-z0-9_./-]+\.rs)\b")
-_FORBIDDEN_DEAD_REPO = "ShintoKosei/dart-ios-gen-snapshot"
+_FORBIDDEN_DEAD_REPO = "ShintoKosei/" + "dart-ios-" + "gen-snapshot"
 
 
 def _iter_doc_markdown_files() -> list[Path]:
@@ -71,7 +71,7 @@ def test_docs_directory_file_count_within_limit() -> None:
 
 def test_all_14_action_yml_author_and_root_action_invariants() -> None:
     action_ymls = sorted([REPO_ROOT / "action.yml", *(REPO_ROOT / "actions").rglob("action.yml")])
-    assert len(action_ymls) == 14, f"Expected 14 action.yml files, found {len(action_ymls)}"
+    assert len(action_ymls) == 16, f"Expected 16 action.yml files, found {len(action_ymls)}"
     for yml_path in action_ymls:
         raw = yml_path.read_bytes()
         assert b"\r" not in raw, f"CR found in {yml_path}"
@@ -111,3 +111,76 @@ def test_bilingual_readme_exact_line_count_symmetry() -> None:
     assert len(en_lines) == len(zh_lines), (
         f"README line count mismatch: README.md={len(en_lines)} vs README.zh-CN.md={len(zh_lines)}"
     )
+
+
+def test_v301_doc_version_consistency_details_spacing_and_tone_hygiene() -> None:
+    import src
+
+    ver = src.__version__
+    for readme_name in ("README.md", "README.zh-CN.md"):
+        txt = (REPO_ROOT / readme_name).read_text(encoding="utf-8")
+        lines = txt.splitlines()
+        top_25 = "\n".join(lines[:25])
+        assert f"v{ver}" in top_25, f"{readme_name} top overview must match current version v{ver}"
+        assert "`55`" in top_25, f"{readme_name} top overview must state 55 subcommands"
+        assert "v2.1.0" not in top_25 and "`29`" not in top_25, f"{readme_name} top overview contains stale v2.1.0/29 text"
+        assert "\u7fa4\u8702" not in txt, f"{readme_name} must not leak internal swarm jargon"
+        assert "ShintoKosei/Opuix" not in txt and "DEEIX-AI/Winc" in txt, f"{readme_name} must cite live production adopter DEEIX-AI/Winc"
+        for idx, ln in enumerate(lines):
+            if ln.strip() == "</details>" and idx + 1 < len(lines):
+                assert lines[idx + 1] == "", (
+                    f"{readme_name}:{idx + 1} must have a blank line immediately after </details> so GFM headings render"
+                )
+
+    assert "门禁" not in (REPO_ROOT / "README.zh-CN.md").read_text(encoding="utf-8"), (
+        "README.zh-CN.md should avoid overusing '门禁' jargon"
+    )
+
+    cl_lines = [ln for ln in (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8").splitlines() if ln.startswith("## [v")]
+    assert cl_lines[:4] == [
+        f"## [v{ver}] - 2027-01-02",
+        *( [ln for ln in cl_lines[1:4]] ),
+    ]
+    assert cl_lines[0].startswith(f"## [v{ver}]")
+    assert cl_lines[1].startswith("## [v3.0.0]")
+    assert cl_lines[2].startswith("## [v2.1.1]")
+    assert cl_lines[3].startswith("## [v2.1.0]")
+
+    eng_first = (REPO_ROOT / "docs/ENGINEERING-NOTES.md").read_text(encoding="utf-8").splitlines()[0]
+    assert f"(`v{ver}`)" in eng_first and "v2.0.0" not in eng_first, (
+        f"ENGINEERING-NOTES.md title must match v{ver}: {eng_first}"
+    )
+
+
+def test_changelog_all_releases_strictly_bilingual_and_zero_hype_terms() -> None:
+    cl_text = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    sections = re.split(r"(?m)^(?=## \[v)", cl_text)[1:]
+    assert len(sections) >= 19, f"Expected >= 19 release sections in CHANGELOG.md, found {len(sections)}"
+    for sec in sections:
+        hdr = sec.splitlines()[0]
+        assert "### English" in sec and "### 简体中文" in sec, (
+            f"CHANGELOG section `{hdr}` is missing bilingual `### English` / `### 简体中文` headings"
+        )
+        en_i = sec.index("### English")
+        zh_i = sec.index("### 简体中文")
+        assert en_i < zh_i, f"CHANGELOG section `{hdr}` must place `### English` before `### 简体中文`"
+        en_body = sec[en_i + len("### English") : zh_i].strip()
+        zh_body = sec[zh_i + len("### 简体中文") :].strip()
+        assert len(en_body) >= 40 and len(zh_body) >= 30, f"CHANGELOG section `{hdr}` has empty EN/ZH body"
+
+    banned = (
+        "\u4e09\u7ea7\u706b\u7bad",
+        "Three-Stage Roc" + "ket",
+        "Roc" + "ket Stage",
+        "Roc" + "ketCore",
+        "Seals Un" + "locked",
+        "\u7fa4\u8702",
+        "\u7834\u58c1",
+        "\u738b\u724c",
+        "\u9632\u7ffb\u8f66",
+        "\u8def\u7ebf A",
+    )
+    for rel_doc in ("CHANGELOG.md", "README.md", "README.zh-CN.md", "docs/ENGINEERING-NOTES.md", "docs/REFERENCE.md"):
+        content = (REPO_ROOT / rel_doc).read_text(encoding="utf-8")
+        for term in banned:
+            assert term not in content, f"{rel_doc} must not contain colloquial/internal term {term!r}"

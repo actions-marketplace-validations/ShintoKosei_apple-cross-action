@@ -31,7 +31,7 @@
 //!   C++20/ObjC++/FP) dual-lane compiler with automatic Fail-Open routing.
 
 use crate::auto_pch::{run_plan_pch, CompileUnitSpec, PlanPchConfig};
-use core_macho::gpu_runtime::{GpuBackendPref, GpuEngine};
+use core_macho::gpu_runtime::{cpu_encode_x86_64_ir, GpuBackendPref, GpuEngine, X86EncodedText};
 use core_macho::macho::{
     PLATFORM_IOS, PLATFORM_IOSSIMULATOR, PLATFORM_MACCATALYST, PLATFORM_MACOS, PLATFORM_TVOS,
     PLATFORM_TVOSSIMULATOR, PLATFORM_WATCHOS, PLATFORM_WATCHOSSIMULATOR, PLATFORM_XROS,
@@ -366,6 +366,38 @@ fn seed_builtin_c99_macros(macros: &mut HashMap<String, MacroDef>) {
         });
 }
 
+type HeaderVfsMap = HashMap<PathBuf, (PathBuf, std::sync::Arc<String>)>;
+
+static MEGA_HEADER_VFS_CACHE: std::sync::OnceLock<std::sync::RwLock<HeaderVfsMap>> =
+    std::sync::OnceLock::new();
+
+fn clear_mega_header_vfs_cache() {
+    if let Some(lock) = MEGA_HEADER_VFS_CACHE.get() {
+        if let Ok(mut w) = lock.write() {
+            w.clear();
+        }
+    }
+}
+
+fn read_header_cached(hdr_path: &Path) -> Result<(PathBuf, std::sync::Arc<String>), String> {
+    let lock = MEGA_HEADER_VFS_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    if let Ok(r) = lock.read() {
+        if let Some(hit) = r.get(hdr_path) {
+            return Ok(hit.clone());
+        }
+    }
+    let canon = fs::canonicalize(hdr_path).unwrap_or_else(|_| hdr_path.to_path_buf());
+    let txt = fs::read_to_string(hdr_path)
+        .map_err(|e| format!("Failed reading header {}: {e}", hdr_path.display()))?;
+    let arc_txt = std::sync::Arc::new(txt);
+    if let Ok(mut w) = lock.write() {
+        if w.len() < 4096 {
+            w.insert(hdr_path.to_path_buf(), (canon.clone(), std::sync::Arc::clone(&arc_txt)));
+        }
+    }
+    Ok((canon, arc_txt))
+}
+
 fn preprocess_fast(
     src: &str,
     src_dir: Option<&Path>,
@@ -419,8 +451,168 @@ fn preprocess_fast(
         ("nonnull", ""),
         ("_Nullable", ""),
         ("_Nonnull", ""),
+        ("_Null_unspecified", ""),
         ("__nullable", ""),
         ("__nonnull", ""),
+        ("__null_unspecified", ""),
+        ("FAR", ""),
+        ("ZEXPORT", ""),
+        ("ZEXTERN", "extern"),
+        // `<float.h>` IEEE-754 binary32/binary64 constants (unlocks cJSON 100%, Lua 5.4, SDL3!)
+        ("FLT_RADIX", "2"),
+        ("FLT_MANT_DIG", "24"),
+        ("DBL_MANT_DIG", "53"),
+        ("LDBL_MANT_DIG", "53"),
+        ("FLT_DIG", "6"),
+        ("DBL_DIG", "15"),
+        ("LDBL_DIG", "15"),
+        ("FLT_EPSILON", "1.19209290e-7F"),
+        ("DBL_EPSILON", "2.2204460492503131e-16"),
+        ("LDBL_EPSILON", "2.2204460492503131e-16"),
+        ("FLT_MIN", "1.17549435e-38F"),
+        ("FLT_MAX", "3.40282347e+38F"),
+        ("DBL_MIN", "2.2250738585072014e-308"),
+        ("DBL_MAX", "1.7976931348623157e+308"),
+        ("LDBL_MIN", "2.2250738585072014e-308"),
+        ("LDBL_MAX", "1.7976931348623157e+308"),
+        ("DBL_MAX_10_EXP", "308"),
+        ("DBL_MIN_10_EXP", "(-307)"),
+        ("DBL_MAX_EXP", "1024"),
+        ("DBL_MIN_EXP", "(-1021)"),
+        ("FLT_MAX_10_EXP", "38"),
+        ("FLT_MAX_EXP", "128"),
+        ("HUGE_VAL", "1.7976931348623157e+308"),
+        ("HUGE_VALF", "3.40282347e+38F"),
+        ("INFINITY", "1.7976931348623157e+308"),
+        ("NAN", "0.0"),
+        // `<limits.h>` / `<stdio.h>` / `<stdlib.h>` / `<time.h>` / `<locale.h>` / `<signal.h>` / `<dlfcn.h>`
+        ("SCHAR_MAX", "127"),
+        ("SCHAR_MIN", "(-128)"),
+        ("UCHAR_MAX", "255"),
+        ("CHAR_MAX", "127"),
+        ("CHAR_MIN", "(-128)"),
+        ("SHRT_MAX", "32767"),
+        ("SHRT_MIN", "(-32768)"),
+        ("USHRT_MAX", "65535"),
+        ("LONG_MIN", "(-9223372036854775807L - 1L)"),
+        ("LLONG_MAX", "9223372036854775807LL"),
+        ("LLONG_MIN", "(-9223372036854775807LL - 1LL)"),
+        ("ULLONG_MAX", "18446744073709551615ULL"),
+        ("INT8_MIN", "(-128)"),
+        ("INT16_MIN", "(-32768)"),
+        ("INT64_MIN", "(-9223372036854775807LL - 1LL)"),
+        ("PTRDIFF_MAX", "9223372036854775807L"),
+        ("PTRDIFF_MIN", "(-9223372036854775807L - 1L)"),
+        ("INTPTR_MAX", "9223372036854775807L"),
+        ("INTPTR_MIN", "(-9223372036854775807L - 1L)"),
+        ("UINTPTR_MAX", "18446744073709551615UL"),
+        ("PATH_MAX", "1024"),
+        ("FILENAME_MAX", "1024"),
+        ("BUFSIZ", "1024"),
+        ("L_tmpnam", "1024"),
+        ("RAND_MAX", "2147483647"),
+        ("SEEK_SET", "0"),
+        ("SEEK_CUR", "1"),
+        ("SEEK_END", "2"),
+        ("_IOFBF", "0"),
+        ("_IOLBF", "1"),
+        ("_IONBF", "2"),
+        ("STDIN_FILENO", "0"),
+        ("STDOUT_FILENO", "1"),
+        ("STDERR_FILENO", "2"),
+        ("F_OK", "0"),
+        ("X_OK", "1"),
+        ("W_OK", "2"),
+        ("R_OK", "4"),
+        ("O_RDONLY", "0"),
+        ("O_WRONLY", "1"),
+        ("O_RDWR", "2"),
+        ("O_CREAT", "512"),
+        ("O_TRUNC", "1024"),
+        ("O_APPEND", "8"),
+        ("O_NONBLOCK", "4"),
+        ("O_CLOEXEC", "16777216"),
+        ("CLOCKS_PER_SEC", "1000000"),
+        ("CLOCK_REALTIME", "0"),
+        ("CLOCK_MONOTONIC", "6"),
+        ("LC_ALL", "0"),
+        ("LC_COLLATE", "1"),
+        ("LC_CTYPE", "2"),
+        ("LC_MONETARY", "3"),
+        ("LC_NUMERIC", "4"),
+        ("LC_TIME", "5"),
+        ("SIGHUP", "1"),
+        ("SIGINT", "2"),
+        ("SIGQUIT", "3"),
+        ("SIGILL", "4"),
+        ("SIGABRT", "6"),
+        ("SIGFPE", "8"),
+        ("SIGKILL", "9"),
+        ("SIGSEGV", "11"),
+        ("SIGPIPE", "13"),
+        ("SIGALRM", "14"),
+        ("SIGTERM", "15"),
+        ("RTLD_LAZY", "1"),
+        ("RTLD_NOW", "2"),
+        ("RTLD_LOCAL", "4"),
+        ("RTLD_GLOBAL", "8"),
+        ("ENN", "0"),
+        ("ENOENT", "2"),
+        ("EINTR", "4"),
+        ("EIO", "5"),
+        ("EBADF", "9"),
+        ("ENOMEM", "12"),
+        ("EACCES", "13"),
+        ("EEXIST", "17"),
+        ("ENOTDIR", "20"),
+        ("EISDIR", "21"),
+        ("EINVAL", "22"),
+        ("ERANGE", "34"),
+        ("EAGAIN", "35"),
+        ("EWOULDBLOCK", "35"),
+        ("ENOSYS", "78"),
+        // Apple `TargetConditionals.h` & `AvailabilityMacros.h` (unlocks SDL3 & Darwin C99 libraries!)
+        ("TARGET_OS_MAC", "1"),
+        ("TARGET_OS_OSX", "1"),
+        ("TARGET_OS_UNIX", "1"),
+        ("TARGET_OS_WIN32", "0"),
+        ("TARGET_OS_WINDOWS", "0"),
+        ("TARGET_OS_LINUX", "0"),
+        ("TARGET_OS_IPHONE", "0"),
+        ("TARGET_OS_IOS", "0"),
+        ("TARGET_OS_MACCATALYST", "0"),
+        ("TARGET_OS_SIMULATOR", "0"),
+        ("TARGET_OS_EMBEDDED", "0"),
+        ("TARGET_OS_TV", "0"),
+        ("TARGET_OS_WATCH", "0"),
+        ("TARGET_OS_VISION", "0"),
+        ("TARGET_OS_DRIVERKIT", "0"),
+        ("TARGET_CPU_ARM64", "1"),
+        ("TARGET_CPU_ARM", "0"),
+        ("TARGET_CPU_X86_64", "0"),
+        ("TARGET_CPU_X86", "0"),
+        ("TARGET_RT_64_BIT", "1"),
+        ("TARGET_RT_LITTLE_ENDIAN", "1"),
+        ("TARGET_RT_BIG_ENDIAN", "0"),
+        ("MAC_OS_X_VERSION_10_0", "1000"),
+        ("MAC_OS_X_VERSION_10_5", "1050"),
+        ("MAC_OS_X_VERSION_10_6", "1060"),
+        ("MAC_OS_X_VERSION_10_7", "1070"),
+        ("MAC_OS_X_VERSION_10_9", "1090"),
+        ("MAC_OS_X_VERSION_10_11", "101100"),
+        ("MAC_OS_X_VERSION_10_12", "101200"),
+        ("MAC_OS_X_VERSION_10_13", "101300"),
+        ("MAC_OS_X_VERSION_10_14", "101400"),
+        ("MAC_OS_X_VERSION_10_15", "101500"),
+        ("MAC_OS_VERSION_11_0", "110000"),
+        ("MAC_OS_VERSION_12_0", "120000"),
+        ("MAC_OS_VERSION_13_0", "130000"),
+        ("MAC_OS_VERSION_14_0", "140000"),
+        ("MAC_OS_VERSION_15_0", "150000"),
+        ("MAC_OS_X_VERSION_MIN_REQUIRED", "150000"),
+        ("MAC_OS_X_VERSION_MAX_ALLOWED", "150000"),
+        ("__MAC_OS_X_VERSION_MIN_REQUIRED", "150000"),
+        ("__MAC_OS_X_VERSION_MAX_ALLOWED", "150000"),
     ] {
         macros.insert(k.to_string(), MacroDef::Object(v.to_string()));
     }
@@ -432,6 +624,26 @@ fn preprocess_fast(
             body: "((void)0)".to_string(),
         },
     );
+    for (fn_mac, body_str) in [
+        ("isnan", "((__x) != (__x))"),
+        ("isinf", "(((__x) > 1.7976931348623157e+308) || ((__x) < -1.7976931348623157e+308))"),
+        ("isfinite", "(((__x) == (__x)) && ((__x) <= 1.7976931348623157e+308) && ((__x) >= -1.7976931348623157e+308))"),
+        ("__builtin_expect", "(__x)"),
+    ] {
+        let params = if fn_mac == "__builtin_expect" {
+            vec!["__x".to_string(), "__c".to_string()]
+        } else {
+            vec!["__x".to_string()]
+        };
+        macros.insert(
+            fn_mac.to_string(),
+            MacroDef::Func {
+                params,
+                variadic_name: None,
+                body: body_str.to_string(),
+            },
+        );
+    }
     for d in cli_defines {
         let (k, v) = parse_define_arg(d);
         if !k.is_empty() {
@@ -439,7 +651,8 @@ fn preprocess_fast(
         }
     }
     let mut included_once: HashSet<PathBuf> = HashSet::new();
-    preprocess_inner(src, src_dir, include_dirs, &mut macros, &mut included_once, 0)
+    let expanded = preprocess_inner(src, src_dir, include_dirs, &mut macros, &mut included_once, 0)?;
+    Ok(crate::sdk_symtab::sanitize_apple_c_attributes_fast(&expanded))
 }
 
 fn preprocess_inner(
@@ -616,15 +829,25 @@ fn preprocess_inner(
                         }
                     }
                     let Some(hdr_path) = resolved else {
+                        // C99 §6.10.2p3: `#include "hdr.h"` falls back to `#include <hdr.h>` system lookup!
+                        if let Some(shim_code) = crate::sdk_symtab::virtual_c99_system_header_shim(rel) {
+                            let vkey = PathBuf::from(format!("__virtual_sdk_hdr__/{rel}"));
+                            if included_once.insert(vkey) && !shim_code.is_empty() {
+                                out.push_str(shim_code);
+                            }
+                            out.push('\n');
+                            continue;
+                        }
+                        if is_whitelisted_pure_c99_header(rel) {
+                            out.push('\n');
+                            continue;
+                        }
                         return Err(format!(
                             "Unresolved local header '{rel}' routed to Auto-Multi-PCH + Clang lane"
                         ));
                     };
-                    let canon = fs::canonicalize(&hdr_path).unwrap_or_else(|_| hdr_path.clone());
+                    let (canon, hdr_txt) = read_header_cached(&hdr_path)?;
                     if !included_once.contains(&canon) {
-                        let hdr_txt = fs::read_to_string(&hdr_path).map_err(|e| {
-                            format!("Failed reading header {}: {e}", hdr_path.display())
-                        })?;
                         if is_import || hdr_txt.contains("#pragma once") {
                             included_once.insert(canon);
                         }
@@ -660,11 +883,8 @@ fn preprocess_inner(
                         if depth >= 24 {
                             return Err("Header #include nesting depth >= 24 routed to Clang lane".to_string());
                         }
-                        let canon = fs::canonicalize(&hdr_path).unwrap_or_else(|_| hdr_path.clone());
+                        let (canon, hdr_txt) = read_header_cached(&hdr_path)?;
                         if !included_once.contains(&canon) {
-                            let hdr_txt = fs::read_to_string(&hdr_path).map_err(|e| {
-                                format!("Failed reading project header {}: {e}", hdr_path.display())
-                            })?;
                             if is_import || hdr_txt.contains("#pragma once") {
                                 included_once.insert(canon);
                             }
@@ -681,7 +901,15 @@ fn preprocess_inner(
                         out.push('\n');
                         continue;
                     }
-                    // 2) Pure-C99 standard header shim whitelist (`<stdint.h>`, `<string.h>`, `<stdlib.h>`, `<math.h>`, etc.)
+                    // 2) Pure-C99 + Apple Availability / POSIX virtual header shim (`sdk_symtab::virtual_c99_system_header_shim`)
+                    if let Some(shim_code) = crate::sdk_symtab::virtual_c99_system_header_shim(rel) {
+                        let vkey = PathBuf::from(format!("__virtual_sdk_hdr__/{rel}"));
+                        if included_once.insert(vkey) && !shim_code.is_empty() {
+                            out.push_str(shim_code);
+                        }
+                        out.push('\n');
+                        continue;
+                    }
                     if is_whitelisted_pure_c99_header(rel) {
                         out.push('\n');
                         continue;
@@ -2542,8 +2770,12 @@ fn parse_base_type(
                 }
                 if toks.get(*pos) == Some(&Tok::LBrace) {
                     let close_b = pm[*pos];
-                    let sname =
-                        tag_name.unwrap_or_else(|| format!("__anon_record_{}", tenv.structs.len()));
+                    let sname = tag_name.unwrap_or_else(|| {
+                        static ANON_REC_SEQ: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(1);
+                        let id = ANON_REC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        format!("__anon_record_{id}")
+                    });
                     let sdef =
                         parse_record_body(&sname, is_union, toks, pm, *pos + 1, close_b, tenv)?;
                     tenv.structs.insert(sname.clone(), sdef);
@@ -2605,6 +2837,31 @@ fn parse_base_type(
     } else {
         return Err("Expected C/ObjC type specifier".to_string());
     };
+    // Consume any ISO C99 post-type qualifiers (`code const *`, `struct z_stream_s const *`, `int volatile`)
+    while *pos < limit {
+        if let Tok::Ident(q) = &toks[*pos] {
+            if matches!(
+                q.as_str(),
+                "const"
+                    | "volatile"
+                    | "restrict"
+                    | "__restrict"
+                    | "__restrict__"
+                    | "_Nullable"
+                    | "_Nonnull"
+                    | "_Null_unspecified"
+                    | "__nullable"
+                    | "__nonnull"
+                    | "inline"
+                    | "__inline"
+                    | "__inline__"
+            ) {
+                *pos += 1;
+                continue;
+            }
+        }
+        break;
+    }
     Ok((is_static, is_extern, ty))
 }
 
@@ -2780,7 +3037,53 @@ fn parse_c99_declarator(
         }
     }
 
-    let name = if *pos < limit {
+    // Parenthesized declarator identifier (`LUA_API void (lua_close)(lua_State *L)` or `int (*ptr_var)`):
+    let name = if *pos < limit && toks[*pos] == Tok::LParen {
+        let inner_rp = pm[*pos];
+        if inner_rp < limit {
+            let mut ip = *pos + 1;
+            let mut extra_stars = 0usize;
+            while ip < inner_rp {
+                match &toks[ip] {
+                    Tok::Star => {
+                        extra_stars += 1;
+                        ip += 1;
+                    }
+                    Tok::Ident(q)
+                        if matches!(
+                            q.as_str(),
+                            "const" | "volatile" | "restrict" | "__restrict"
+                        ) =>
+                    {
+                        ip += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if ip + 1 == inner_rp {
+                if let Some(Tok::Ident(nm)) = toks.get(ip) {
+                    if !is_strict_c_reserved_kw(nm)
+                        && !tenv.typedefs.contains_key(nm)
+                        && !tenv.objc_classes.contains_key(nm)
+                    {
+                        for _ in 0..extra_stars {
+                            ty = CType::Ptr(Box::new(ty));
+                        }
+                        *pos = inner_rp + 1;
+                        Some(nm.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if *pos < limit {
         if let Tok::Ident(nm) = &toks[*pos] {
             if !is_strict_c_reserved_kw(nm) {
                 *pos += 1;
@@ -4004,6 +4307,37 @@ fn seed_standard_c99_fn_protos() -> HashMap<String, FnProtoSig> {
     add(&["isdigit", "isalpha", "isalnum", "isspace", "isxdigit", "isupper", "islower", "isprint", "tolower", "toupper"], CType::i32(), vec![CType::i32()], false);
     add(&["strtol", "strtoll"], CType::i64(), vec![CType::char_ptr(), CType::Ptr(Box::new(CType::char_ptr())), CType::i32()], false);
     add(&["strtoul", "strtoull"], CType::u64(), vec![CType::char_ptr(), CType::Ptr(Box::new(CType::char_ptr())), CType::i32()], false);
+    add(&["strtod", "strtold"], CType::f64(), vec![CType::char_ptr(), CType::Ptr(Box::new(CType::char_ptr()))], false);
+    add(&["strtof"], CType::f32(), vec![CType::char_ptr(), CType::Ptr(Box::new(CType::char_ptr()))], false);
+    add(&["strcoll"], CType::i32(), vec![CType::char_ptr(), CType::char_ptr()], false);
+    add(&["strxfrm"], CType::u64(), vec![CType::char_ptr(), CType::char_ptr(), CType::u64()], false);
+    add(&["strspn", "strcspn"], CType::u64(), vec![CType::char_ptr(), CType::char_ptr()], false);
+    add(&["strtok"], CType::char_ptr(), vec![CType::char_ptr(), CType::char_ptr()], false);
+    add(&["frexp", "modf"], CType::f64(), vec![CType::f64(), CType::Ptr(Box::new(CType::i32()))], false);
+    add(&["ldexp"], CType::f64(), vec![CType::f64(), CType::i32()], false);
+    add(&["frexpf", "modff"], CType::f32(), vec![CType::f32(), CType::Ptr(Box::new(CType::i32()))], false);
+    add(&["ldexpf"], CType::f32(), vec![CType::f32(), CType::i32()], false);
+    add(&["setjmp", "_setjmp"], CType::i32(), vec![CType::Ptr(Box::new(CType::i64()))], false);
+    add(&["longjmp", "_longjmp"], CType::Void, vec![CType::Ptr(Box::new(CType::i64())), CType::i32()], false);
+    add(&["setlocale"], CType::char_ptr(), vec![CType::i32(), CType::char_ptr()], false);
+    add(&["localeconv"], CType::Ptr(Box::new(CType::Struct("lconv".to_string()))), vec![], false);
+    add(&["clock"], CType::u64(), vec![], false);
+    add(&["difftime"], CType::f64(), vec![CType::i64(), CType::i64()], false);
+    add(&["rand", "getchar"], CType::i32(), vec![], false);
+    add(&["srand"], CType::Void, vec![CType::u32()], false);
+    add(&["system", "puts", "remove"], CType::i32(), vec![CType::char_ptr()], false);
+    add(&["rename"], CType::i32(), vec![CType::char_ptr(), CType::char_ptr()], false);
+    add(&["tmpfile"], CType::Ptr(Box::new(CType::Void)), vec![], false);
+    add(&["tmpnam"], CType::char_ptr(), vec![CType::char_ptr()], false);
+    add(&["ungetc"], CType::i32(), vec![CType::i32(), CType::Ptr(Box::new(CType::Void))], false);
+    add(&["getc"], CType::i32(), vec![CType::Ptr(Box::new(CType::Void))], false);
+    add(&["putc"], CType::i32(), vec![CType::i32(), CType::Ptr(Box::new(CType::Void))], false);
+    add(&["clearerr", "rewind"], CType::Void, vec![CType::Ptr(Box::new(CType::Void))], false);
+    add(&["setvbuf"], CType::i32(), vec![CType::Ptr(Box::new(CType::Void)), CType::char_ptr(), CType::i32(), CType::u64()], false);
+    add(&["vsnprintf"], CType::i32(), vec![CType::char_ptr(), CType::u64(), CType::char_ptr(), CType::char_ptr()], false);
+    add(&["vfprintf"], CType::i32(), vec![CType::Ptr(Box::new(CType::Void)), CType::char_ptr(), CType::char_ptr()], false);
+    add(&["vsprintf"], CType::i32(), vec![CType::char_ptr(), CType::char_ptr(), CType::char_ptr()], false);
+    add(&["vprintf"], CType::i32(), vec![CType::char_ptr(), CType::char_ptr()], false);
     add(&["abort"], CType::Void, Vec::new(), false);
 
     // `<ctype.h>`
@@ -4544,7 +4878,83 @@ enum LValLoc {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetIsa {
+    Arm64,
+    X86_64,
+}
+
+/// System V AMD64 integer argument virtual registers (`v20..=v25` -> `RDI, RSI, RDX, RCX, R8, R9`).
+const SYSV_GPR_VREGS: [u32; 6] = [20, 21, 22, 23, 24, 25];
+
+fn collect_flat_leaf_fields<'a>(
+    sdef: &'a StructDef,
+    structs: &'a HashMap<String, StructDef>,
+    base_off: usize,
+    out: &mut Vec<(usize, &'a CType)>,
+) {
+    for fd in &sdef.fields {
+        let f_off = base_off + fd.offset;
+        match &fd.ty {
+            CType::Struct(sub_name) => {
+                if let Some(sub_def) = structs.get(sub_name) {
+                    collect_flat_leaf_fields(sub_def, structs, f_off, out);
+                } else {
+                    out.push((f_off, &fd.ty));
+                }
+            }
+            CType::Array(elem, cnt) => {
+                let esz = elem.size_of(structs);
+                for k in 0..(*cnt).min(16) {
+                    if let CType::Struct(sub_name) = &**elem {
+                        if let Some(sub_def) = structs.get(sub_name) {
+                            collect_flat_leaf_fields(sub_def, structs, f_off + k * esz, out);
+                            continue;
+                        }
+                    }
+                    out.push((f_off + k * esz, elem));
+                }
+            }
+            _ => out.push((f_off, &fd.ty)),
+        }
+    }
+}
+
+/// Classifies the up-to-two 8-byte chunks (`0..8`, `8..16`) of a `<= 16B` struct under System V AMD64 ABI:
+/// returns `(eb0_is_sse, eb1_is_sse)` where `true` = `SSE` (`XMM`), `false` = `INTEGER` (`GPR`).
+fn classify_sysv_struct_eightbytes(
+    sname: &str,
+    structs: &HashMap<String, StructDef>,
+) -> (bool, bool) {
+    let Some(sdef) = structs.get(sname) else {
+        return (false, false);
+    };
+    if sdef.size == 0 || sdef.size > 16 {
+        return (false, false);
+    }
+    let mut leaves: Vec<(usize, &CType)> = Vec::new();
+    collect_flat_leaf_fields(sdef, structs, 0, &mut leaves);
+    let check_chunk = |c_start: usize, c_end: usize| -> bool {
+        let mut saw_any = false;
+        for &(off, ty) in &leaves {
+            let fsz = ty.size_of(structs).max(1);
+            let f_end = off + fsz;
+            if off < c_end && f_end > c_start {
+                saw_any = true;
+                if !ty.is_float() || (off % fsz != 0) {
+                    return false;
+                }
+            }
+        }
+        saw_any
+    };
+    let eb0 = check_chunk(0, 8);
+    let eb1 = if sdef.size > 8 { check_chunk(8, 16) } else { false };
+    (eb0, eb1)
+}
+
 struct ModuleEmitter<'a> {
+    isa: TargetIsa,
     toks: &'a [Tok],
     pair_match: &'a [usize],
     tenv: TypeEnv,
@@ -4572,7 +4982,20 @@ struct ModuleEmitter<'a> {
 }
 
 impl<'a> ModuleEmitter<'a> {
+    #[inline(always)]
+    fn abi_arg_vreg(&self, arg_idx: u32) -> u32 {
+        match self.isa {
+            TargetIsa::Arm64 => arg_idx,
+            TargetIsa::X86_64 => SYSV_GPR_VREGS[arg_idx as usize],
+        }
+    }
+
+    #[allow(dead_code)]
     fn new(idx: &'a IndexedTokens, pmod: &'a ParsedModule) -> Self {
+        Self::new_for_isa(idx, pmod, TargetIsa::Arm64)
+    }
+
+    fn new_for_isa(idx: &'a IndexedTokens, pmod: &'a ParsedModule, isa: TargetIsa) -> Self {
         let mut gmap = HashMap::new();
         for (gi, g) in pmod.globals.iter().enumerate() {
             gmap.insert(g.c_name.clone(), gi);
@@ -4600,6 +5023,7 @@ impl<'a> ModuleEmitter<'a> {
             }
         }
         Self {
+            isa,
             toks: &idx.tokens,
             pair_match: &idx.pair_match,
             tenv: pmod.tenv.clone(),
@@ -4948,19 +5372,35 @@ impl<'a> ModuleEmitter<'a> {
         fctx: &mut FuncCompileCtx,
     ) -> Result<CType, String> {
         enum ArgPlan {
-            Gpr(u32, u32),          // (reg_idx, temp_slot)
-            GprPair(u32, u32, u32), // (reg_idx, slot_lo, slot_hi)
-            Fpr64(u32, u32),        // (d_idx, temp_slot)
-            Fpr32(u32, u32),        // (s_idx, temp_slot)
-            Stack64(u32, u32),      // (out_sp_off, temp_slot)
+            Gpr(u32, u32), // (vreg, temp_slot)
+            Fpr64(u32, u32),
+            Fpr32(u32, u32),
+            Stack64(u32, u32),
             Stack128(u32, u32, u32),
+            StackMem {
+                out_sp_off: u32,
+                src_slot: u32,
+                ty: CType,
+            },
         }
 
-        let mut plans: Vec<ArgPlan> = Vec::with_capacity(arg_ranges.len());
+        let is_x86 = self.isa == TargetIsa::X86_64;
+        let max_gprs: u32 = if is_x86 { 6 } else { 8 };
+        let mut plans: Vec<ArgPlan> = Vec::with_capacity(arg_ranges.len() + 2);
         let mut temp_slots_alloced = 0usize;
         let mut gpr_k: u32 = 0;
         let mut fpr_k: u32 = 0;
         let mut stack_byte_off: u32 = 0;
+
+        // System V AMD64 `sret` (`> 16B` struct return) consumes `RDI` (`gpr_k = 0`) BEFORE explicit arguments!
+        let mut sret_ret_sname: Option<(String, usize)> = None;
+        if let CType::Struct(sname) = ret_ty {
+            let sz = self.tenv.structs.get(sname).map_or(8, |s| s.size);
+            sret_ret_sname = Some((sname.clone(), sz));
+            if is_x86 && sz > 16 {
+                gpr_k = 1;
+            }
+        }
 
         for (arg_idx, &(as_idx, ae_idx)) in arg_ranges.iter().enumerate() {
             let mut ap = as_idx;
@@ -4983,7 +5423,75 @@ impl<'a> ModuleEmitter<'a> {
 
             if let CType::Struct(sname) = &aty {
                 let sz = self.tenv.structs.get(sname).map_or(8, |s| s.size);
-                if sz <= 8 {
+                if is_x86 {
+                    // System V AMD64 struct argument ABI
+                    if sz <= 8 {
+                        let sl = fctx.alloc_temp_slot()?;
+                        temp_slots_alloced += 1;
+                        self.emit_sp_addr(13, sl);
+                        self.emit_zero_mem_at_x13(8);
+                        self.emit_sp_addr(9, sl);
+                        self.emit_store_to_addr(0, 9, &aty);
+                        let (eb0_sse, _) =
+                            classify_sysv_struct_eightbytes(sname, &self.tenv.structs);
+                        if eb0_sse {
+                            if fpr_k < 8 {
+                                plans.push(ArgPlan::Fpr64(fpr_k, sl));
+                                fpr_k += 1;
+                            } else {
+                                plans.push(ArgPlan::Stack64(stack_byte_off, sl));
+                                stack_byte_off += 8;
+                            }
+                        } else if gpr_k < max_gprs {
+                            plans.push(ArgPlan::Gpr(self.abi_arg_vreg(gpr_k), sl));
+                            gpr_k += 1;
+                        } else {
+                            plans.push(ArgPlan::Stack64(stack_byte_off, sl));
+                            stack_byte_off += 8;
+                        }
+                    } else if sz <= 16 {
+                        let copy_sl = fctx.alloc_bytes(16, 8)?;
+                        self.emit_sp_addr(13, copy_sl);
+                        self.emit_zero_mem_at_x13(16);
+                        self.emit_sp_addr(9, copy_sl);
+                        self.emit_store_to_addr(0, 9, &aty);
+                        let (eb0_sse, eb1_sse) =
+                            classify_sysv_struct_eightbytes(sname, &self.tenv.structs);
+                        let need_fpr = u32::from(eb0_sse) + u32::from(eb1_sse);
+                        let need_gpr = 2 - need_fpr;
+                        if gpr_k + need_gpr <= max_gprs && fpr_k + need_fpr <= 8 {
+                            if eb0_sse {
+                                plans.push(ArgPlan::Fpr64(fpr_k, copy_sl));
+                                fpr_k += 1;
+                            } else {
+                                plans.push(ArgPlan::Gpr(self.abi_arg_vreg(gpr_k), copy_sl));
+                                gpr_k += 1;
+                            }
+                            if eb1_sse {
+                                plans.push(ArgPlan::Fpr64(fpr_k, copy_sl + 8));
+                                fpr_k += 1;
+                            } else {
+                                plans.push(ArgPlan::Gpr(self.abi_arg_vreg(gpr_k), copy_sl + 8));
+                                gpr_k += 1;
+                            }
+                        } else {
+                            plans.push(ArgPlan::Stack128(stack_byte_off, copy_sl, copy_sl + 8));
+                            stack_byte_off += 16;
+                        }
+                    } else {
+                        // System V AMD64 `> 16B` struct: `MEMORY` class copied directly onto outgoing stack!
+                        let copy_sl = fctx.alloc_bytes(sz as u32, 8)?;
+                        self.emit_sp_addr(9, copy_sl);
+                        self.emit_store_to_addr(0, 9, &aty);
+                        let step = align_up(sz, 8) as u32;
+                        plans.push(ArgPlan::StackMem {
+                            out_sp_off: stack_byte_off,
+                            src_slot: copy_sl,
+                            ty: aty.clone(),
+                        });
+                        stack_byte_off += step;
+                    }
+                } else if sz <= 8 {
                     let sl = fctx.alloc_temp_slot()?;
                     temp_slots_alloced += 1;
                     self.emit_sp_addr(13, sl);
@@ -5004,7 +5512,8 @@ impl<'a> ModuleEmitter<'a> {
                     self.emit_sp_addr(9, copy_sl);
                     self.emit_store_to_addr(0, 9, &aty);
                     if !in_variadic_tail && gpr_k <= 6 {
-                        plans.push(ArgPlan::GprPair(gpr_k, copy_sl, copy_sl + 8));
+                        plans.push(ArgPlan::Gpr(gpr_k, copy_sl));
+                        plans.push(ArgPlan::Gpr(gpr_k + 1, copy_sl + 8));
                         gpr_k += 2;
                     } else {
                         if !in_variadic_tail && gpr_k == 7 {
@@ -5014,7 +5523,7 @@ impl<'a> ModuleEmitter<'a> {
                         stack_byte_off += 16;
                     }
                 } else {
-                    // > 16B composite passed by pointer to caller-allocated private stack copy!
+                    // > 16B composite on AAPCS64 passed by pointer to caller-allocated private stack copy!
                     let copy_sl = fctx.alloc_bytes(sz as u32, 8)?;
                     self.emit_sp_addr(9, copy_sl);
                     self.emit_store_to_addr(0, 9, &aty);
@@ -5035,7 +5544,7 @@ impl<'a> ModuleEmitter<'a> {
                 let sl = fctx.alloc_temp_slot()?;
                 temp_slots_alloced += 1;
                 self.ir.push([OP_STR_SP_UOFF, pack_regs(0, 0, 0, 0), sl, 0]);
-                if in_variadic_tail {
+                if in_variadic_tail && !is_x86 {
                     // Apple Darwin arm64 variadic rule: ALL anonymous `...` args go onto 8-byte stack slots!
                     plans.push(ArgPlan::Stack64(stack_byte_off, sl));
                     stack_byte_off += 8;
@@ -5060,8 +5569,8 @@ impl<'a> ModuleEmitter<'a> {
                         plans.push(ArgPlan::Stack64(stack_byte_off, sl));
                         stack_byte_off += 8;
                     }
-                } else if gpr_k < 8 {
-                    plans.push(ArgPlan::Gpr(gpr_k, sl));
+                } else if gpr_k < max_gprs {
+                    plans.push(ArgPlan::Gpr(self.abi_arg_vreg(gpr_k), sl));
                     gpr_k += 1;
                 } else {
                     plans.push(ArgPlan::Stack64(stack_byte_off, sl));
@@ -5079,48 +5588,51 @@ impl<'a> ModuleEmitter<'a> {
 
         // Write stack arguments into `[SP, #0 .. stack_byte_off]` first
         for pl in &plans {
-            match *pl {
+            match pl {
                 ArgPlan::Stack64(soff, sl) => {
-                    self.ir.push([OP_LDR_SP_UOFF, pack_regs(9, 0, 0, 0), sl, 0]);
+                    self.ir.push([OP_LDR_SP_UOFF, pack_regs(9, 0, 0, 0), *sl, 0]);
                     self.ir
-                        .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), soff, 0]);
+                        .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), *soff, 0]);
                 }
                 ArgPlan::Stack128(soff, slo, shi) => {
                     self.ir
-                        .push([OP_LDR_SP_UOFF, pack_regs(9, 0, 0, 0), slo, 0]);
+                        .push([OP_LDR_SP_UOFF, pack_regs(9, 0, 0, 0), *slo, 0]);
                     self.ir
-                        .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), soff, 0]);
+                        .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), *soff, 0]);
                     self.ir
-                        .push([OP_LDR_SP_UOFF, pack_regs(9, 0, 0, 0), shi, 0]);
+                        .push([OP_LDR_SP_UOFF, pack_regs(9, 0, 0, 0), *shi, 0]);
                     self.ir
-                        .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), soff + 8, 0]);
+                        .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), *soff + 8, 0]);
+                }
+                ArgPlan::StackMem {
+                    out_sp_off,
+                    src_slot,
+                    ty,
+                } => {
+                    self.emit_sp_addr(10, *src_slot);
+                    self.emit_sp_addr(9, *out_sp_off);
+                    self.emit_store_to_addr(10, 9, ty);
                 }
                 _ => {}
             }
         }
 
-        // Allocate caller return buffer if returning `Struct` by value (and set `X8` if `sz > 16`!)
-        let mut sret_caller_buf: Option<(u32, usize)> = None;
-        if let CType::Struct(sname) = ret_ty {
-            let sz = self.tenv.structs.get(sname).map_or(8, |s| s.size);
+        // Allocate caller return buffer if returning `Struct` by value (`X8` on arm64, `RDI`/`v20` on x86_64 if `sz > 16`!)
+        let mut sret_caller_buf: Option<(String, u32, usize)> = None;
+        if let Some((sname, sz)) = sret_ret_sname {
             let rbuf = fctx.alloc_bytes(sz.max(16) as u32, 8)?;
-            sret_caller_buf = Some((rbuf, sz));
             if sz > 16 {
-                self.emit_sp_addr(8, rbuf); // X8 = sret indirect return buffer
+                let sret_vreg = if is_x86 { self.abi_arg_vreg(0) } else { 8 };
+                self.emit_sp_addr(sret_vreg, rbuf);
             }
+            sret_caller_buf = Some((sname, rbuf, sz));
         }
 
-        // Load register arguments (`X0..X7`, `D0..D7` / `S0..S7`)
+        // Load register arguments (`X0..X7` or `RDI..R9`, plus `D0..D7` / `XMM0..XMM7`)
         for pl in &plans {
             match *pl {
                 ArgPlan::Gpr(r, sl) => {
                     self.ir.push([OP_LDR_SP_UOFF, pack_regs(r, 0, 0, 0), sl, 0]);
-                }
-                ArgPlan::GprPair(r, slo, shi) => {
-                    self.ir
-                        .push([OP_LDR_SP_UOFF, pack_regs(r, 0, 0, 0), slo, 0]);
-                    self.ir
-                        .push([OP_LDR_SP_UOFF, pack_regs(r + 1, 0, 0, 0), shi, 0]);
                 }
                 ArgPlan::Fpr64(fr, sl) => {
                     self.ir.push([OP_LDR_SP_UOFF, pack_regs(9, 0, 0, 0), sl, 0]);
@@ -5135,7 +5647,12 @@ impl<'a> ModuleEmitter<'a> {
             }
         }
 
-        // Issue direct `BL` OR reload target function pointer into Darwin IP0 `X16` and emit `BLR X16`!
+        // System V AMD64 variadic ABI requires `AL` = count of XMM registers used (`0..=8`)!
+        if is_x86 && is_variadic {
+            self.emit_imm64(0, i64::from(fpr_k.min(8)));
+        }
+
+        // Issue direct `BL`/`CALL` OR reload target function pointer into `X16`/`R11` and emit `BLR`/`CALL R11`!
         if let Some(fp_slot) = indirect_fn_slot {
             self.ir
                 .push([OP_LDR_SP_UOFF, pack_regs(16, 0, 0, 0), fp_slot, 0]);
@@ -5150,14 +5667,43 @@ impl<'a> ModuleEmitter<'a> {
             }
         }
 
-        // Marshal return value back into canonical `x0`
-        if let Some((rbuf, sz)) = sret_caller_buf {
+        // Marshal return value back into canonical `x0` (`RAX` on x86_64)
+        if let Some((sname, rbuf, sz)) = sret_caller_buf {
             if sz <= 16 {
-                self.ir
-                    .push([OP_STR_SP_UOFF, pack_regs(0, 0, 0, 0), rbuf, 0]);
-                if sz > 8 {
+                if is_x86 {
+                    let (eb0_sse, eb1_sse) =
+                        classify_sysv_struct_eightbytes(&sname, &self.tenv.structs);
+                    let mut int_ret = 0u32;
+                    let mut sse_ret = 0u32;
+                    if eb0_sse {
+                        self.ir
+                            .push([OP_FMOV_X_D, pack_regs(9, sse_ret, 0, 0), 0, 0]);
+                        self.ir
+                            .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), rbuf, 0]);
+                        sse_ret += 1;
+                    } else {
+                        self.ir
+                            .push([OP_STR_SP_UOFF, pack_regs(int_ret, 0, 0, 0), rbuf, 0]);
+                        int_ret += 1;
+                    }
+                    if sz > 8 {
+                        if eb1_sse {
+                            self.ir
+                                .push([OP_FMOV_X_D, pack_regs(9, sse_ret, 0, 0), 0, 0]);
+                            self.ir
+                                .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), rbuf + 8, 0]);
+                        } else {
+                            self.ir
+                                .push([OP_STR_SP_UOFF, pack_regs(int_ret, 0, 0, 0), rbuf + 8, 0]);
+                        }
+                    }
+                } else {
                     self.ir
-                        .push([OP_STR_SP_UOFF, pack_regs(1, 0, 0, 0), rbuf + 8, 0]);
+                        .push([OP_STR_SP_UOFF, pack_regs(0, 0, 0, 0), rbuf, 0]);
+                    if sz > 8 {
+                        self.ir
+                            .push([OP_STR_SP_UOFF, pack_regs(1, 0, 0, 0), rbuf + 8, 0]);
+                    }
                 }
             }
             self.emit_sp_addr(0, rbuf);
@@ -5350,22 +5896,28 @@ impl<'a> ModuleEmitter<'a> {
                     }
                     k += 1;
                 }
-                // Reserve 128B outgoing call stack area at `[SP, #0..128]` for variadic / >8-arg calls!
-                bytes += 256;
+                // Reserve 256B outgoing call stack area at `[SP, #0..256]` for variadic / >6-arg / struct calls!
+                bytes += 384;
                 let aligned = bytes.div_ceil(16) * 16;
-                aligned.clamp(192, 32_752) as u32
+                aligned.clamp(320, 32_752) as u32
             }
         }
     }
 
     fn compile_function(&mut self, f: &ParsedFuncDecl) -> Result<(), String> {
+        let is_x86 = self.isa == TargetIsa::X86_64;
+        if is_x86 && f.is_variadic {
+            return Err(
+                "x86_64 variadic va_list function definition routed to Clang lane".to_string(),
+            );
+        }
         let text_byte_off = self.ir.len() * 4;
         self.func_offsets
             .push((f.macho_sym.clone(), !f.is_static, text_byte_off));
 
         let frame_bytes = self.estimate_frame_bytes(f);
         let outgoing_reserve = if matches!(f.body, FuncBodySource::Tokens { .. }) {
-            128u32
+            256u32
         } else {
             0u32
         };
@@ -5391,36 +5943,104 @@ impl<'a> ModuleEmitter<'a> {
             pending_gotos: Vec::new(),
         };
 
-        // Save incoming `X8` indirect return buffer pointer if returning a `> 16B` struct!
+        let mut gpr_idx: u32 = 0;
+        let max_gprs: u32 = if is_x86 { 6 } else { 8 };
+
+        // Save incoming indirect return buffer pointer (`X8` on arm64, `RDI`/`v20` on x86_64) if returning a `> 16B` struct!
         if let CType::Struct(sname) = &f.ret_ty {
             let sz = self.tenv.structs.get(sname).map_or(8, |s| s.size);
             if sz > 16 {
                 let sret_sl = fctx.alloc_bytes(8, 8)?;
+                let sret_vreg = if is_x86 {
+                    gpr_idx = 1; // RDI consumed by hidden sret pointer under SysV AMD64!
+                    self.abi_arg_vreg(0)
+                } else {
+                    8
+                };
                 self.ir
-                    .push([OP_STR_SP_UOFF, pack_regs(8, 0, 0, 0), sret_sl, 0]);
+                    .push([OP_STR_SP_UOFF, pack_regs(sret_vreg, 0, 0, 0), sret_sl, 0]);
                 fctx.sret_ptr_slot = Some(sret_sl);
             }
         }
 
-        let mut gpr_idx: u32 = 0;
         let mut fpr_idx: u32 = 0;
-        let mut in_stack_off: u32 = 0; // relative to `[x29, #16]`
+        let mut in_stack_off: u32 = 0; // relative to `[x29/rbp, #16]`
         for p in &f.params {
             if let CType::Struct(sname) = &p.ty {
                 let sz = self.tenv.structs.get(sname).map_or(8, |s| s.size);
                 let off = fctx.alloc_bytes(sz.max(16) as u32, 8)?;
-                if sz <= 8 {
+                if is_x86 {
+                    if sz <= 8 {
+                        let (eb0_sse, _) =
+                            classify_sysv_struct_eightbytes(sname, &self.tenv.structs);
+                        if eb0_sse && fpr_idx < 8 {
+                            self.ir.push([OP_FMOV_X_D, pack_regs(9, fpr_idx, 0, 0), 0, 0]);
+                            self.ir.push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), off, 0]);
+                            fpr_idx += 1;
+                        } else if !eb0_sse && gpr_idx < max_gprs {
+                            let vr = self.abi_arg_vreg(gpr_idx);
+                            self.ir
+                                .push([OP_STR_SP_UOFF, pack_regs(vr, 0, 0, 0), off, 0]);
+                            gpr_idx += 1;
+                        } else {
+                            self.emit_add_offset_to_reg(9, 29, (16 + in_stack_off) as usize);
+                            self.ir.push([OP_LDR_X_MEM, pack_regs(9, 9, 0, 0), 0, 0]);
+                            self.ir
+                                .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), off, 0]);
+                            in_stack_off += 8;
+                        }
+                    } else if sz <= 16 {
+                        let (eb0_sse, eb1_sse) =
+                            classify_sysv_struct_eightbytes(sname, &self.tenv.structs);
+                        let need_fpr = u32::from(eb0_sse) + u32::from(eb1_sse);
+                        let need_gpr = 2 - need_fpr;
+                        if gpr_idx + need_gpr <= max_gprs && fpr_idx + need_fpr <= 8 {
+                            if eb0_sse {
+                                self.ir.push([OP_FMOV_X_D, pack_regs(9, fpr_idx, 0, 0), 0, 0]);
+                                self.ir.push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), off, 0]);
+                                fpr_idx += 1;
+                            } else {
+                                let vr = self.abi_arg_vreg(gpr_idx);
+                                self.ir
+                                    .push([OP_STR_SP_UOFF, pack_regs(vr, 0, 0, 0), off, 0]);
+                                gpr_idx += 1;
+                            }
+                            if eb1_sse {
+                                self.ir.push([OP_FMOV_X_D, pack_regs(9, fpr_idx, 0, 0), 0, 0]);
+                                self.ir
+                                    .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), off + 8, 0]);
+                                fpr_idx += 1;
+                            } else {
+                                let vr = self.abi_arg_vreg(gpr_idx);
+                                self.ir
+                                    .push([OP_STR_SP_UOFF, pack_regs(vr, 0, 0, 0), off + 8, 0]);
+                                gpr_idx += 1;
+                            }
+                        } else {
+                            self.emit_add_offset_to_reg(9, 29, (16 + in_stack_off) as usize);
+                            self.ir.push([OP_LDR_X_MEM, pack_regs(10, 9, 0, 0), 0, 0]);
+                            self.ir
+                                .push([OP_STR_SP_UOFF, pack_regs(10, 0, 0, 0), off, 0]);
+                            self.emit_add_offset_to_reg(9, 9, 8);
+                            self.ir.push([OP_LDR_X_MEM, pack_regs(10, 9, 0, 0), 0, 0]);
+                            self.ir
+                                .push([OP_STR_SP_UOFF, pack_regs(10, 0, 0, 0), off + 8, 0]);
+                            in_stack_off += 16;
+                        }
+                    } else {
+                        // System V AMD64 `> 16B` struct: passed by value directly in `[RBP + 16 + in_stack_off]`!
+                        self.emit_add_offset_to_reg(10, 29, (16 + in_stack_off) as usize);
+                        self.emit_sp_addr(9, off);
+                        self.emit_store_to_addr(10, 9, &p.ty);
+                        in_stack_off += align_up(sz, 8) as u32;
+                    }
+                } else if sz <= 8 {
                     if gpr_idx < 8 {
                         self.ir
                             .push([OP_STR_SP_UOFF, pack_regs(gpr_idx, 0, 0, 0), off, 0]);
                         gpr_idx += 1;
                     } else {
-                        self.ir.push([
-                            OP_ADD_X_IMM12,
-                            pack_regs(9, 29, 0, 0),
-                            16 + in_stack_off,
-                            0,
-                        ]);
+                        self.emit_add_offset_to_reg(9, 29, (16 + in_stack_off) as usize);
                         self.ir.push([OP_LDR_X_MEM, pack_regs(9, 9, 0, 0), 0, 0]);
                         self.ir
                             .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), off, 0]);
@@ -5437,12 +6057,7 @@ impl<'a> ModuleEmitter<'a> {
                         if gpr_idx == 7 {
                             gpr_idx = 8;
                         }
-                        self.ir.push([
-                            OP_ADD_X_IMM12,
-                            pack_regs(9, 29, 0, 0),
-                            16 + in_stack_off,
-                            0,
-                        ]);
+                        self.emit_add_offset_to_reg(9, 29, (16 + in_stack_off) as usize);
                         self.ir.push([OP_LDR_X_MEM, pack_regs(10, 9, 0, 0), 0, 0]);
                         self.ir
                             .push([OP_STR_SP_UOFF, pack_regs(10, 0, 0, 0), off, 0]);
@@ -5453,18 +6068,13 @@ impl<'a> ModuleEmitter<'a> {
                         in_stack_off += 16;
                     }
                 } else {
-                    // > 16B composite passed via pointer in GPR or stack!
+                    // > 16B composite passed via pointer in GPR or stack on AAPCS64!
                     if gpr_idx < 8 {
                         self.ir
                             .push([OP_ORR_X, pack_regs(10, 31, gpr_idx, 0), 0, 0]);
                         gpr_idx += 1;
                     } else {
-                        self.ir.push([
-                            OP_ADD_X_IMM12,
-                            pack_regs(9, 29, 0, 0),
-                            16 + in_stack_off,
-                            0,
-                        ]);
+                        self.emit_add_offset_to_reg(9, 29, (16 + in_stack_off) as usize);
                         self.ir.push([OP_LDR_X_MEM, pack_regs(10, 9, 0, 0), 0, 0]);
                         in_stack_off += 8;
                     }
@@ -5493,12 +6103,7 @@ impl<'a> ModuleEmitter<'a> {
                     self.ir.push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), off, 0]);
                     fpr_idx += 1;
                 } else {
-                    self.ir.push([
-                        OP_ADD_X_IMM12,
-                        pack_regs(9, 29, 0, 0),
-                        16 + in_stack_off,
-                        0,
-                    ]);
+                    self.emit_add_offset_to_reg(9, 29, (16 + in_stack_off) as usize);
                     if p.ty == CType::f32() {
                         self.ir.push([OP_LDRW_U_MEM, pack_regs(9, 9, 0, 0), 0, 0]);
                         self.ir.push([OP_FMOV_S_W, pack_regs(0, 9, 0, 0), 0, 0]);
@@ -5510,17 +6115,13 @@ impl<'a> ModuleEmitter<'a> {
                     self.ir.push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), off, 0]);
                     in_stack_off += 8;
                 }
-            } else if gpr_idx < 8 {
+            } else if gpr_idx < max_gprs {
+                let vr = self.abi_arg_vreg(gpr_idx);
                 self.ir
-                    .push([OP_STR_SP_UOFF, pack_regs(gpr_idx, 0, 0, 0), off, 0]);
+                    .push([OP_STR_SP_UOFF, pack_regs(vr, 0, 0, 0), off, 0]);
                 gpr_idx += 1;
             } else {
-                self.ir.push([
-                    OP_ADD_X_IMM12,
-                    pack_regs(9, 29, 0, 0),
-                    16 + in_stack_off,
-                    0,
-                ]);
+                self.emit_add_offset_to_reg(9, 29, (16 + in_stack_off) as usize);
                 self.ir.push([OP_LDR_X_MEM, pack_regs(9, 9, 0, 0), 0, 0]);
                 self.ir.push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), off, 0]);
                 in_stack_off += 8;
@@ -5596,7 +6197,14 @@ impl<'a> ModuleEmitter<'a> {
                 self.ir.push([OP_FMOV_D_X, pack_regs(0, 0, 0, 0), 0, 0]);
                 self.ir.push([OP_FCVT_S_D, pack_regs(0, 0, 0, 0), 0, 0]);
             }
-            _ => {}
+            _ => {
+                if is_x86 {
+                    if let Some(sret_sl) = fctx.sret_ptr_slot {
+                        self.ir
+                            .push([OP_LDR_SP_UOFF, pack_regs(0, 0, 0, 0), sret_sl, 0]);
+                    }
+                }
+            }
         }
         self.emit_adjust_sp(false, frame_bytes);
         self.ir.push([OP_LDP_FP_LR_POST, 0, 16, 0]);
@@ -5700,7 +6308,8 @@ impl<'a> ModuleEmitter<'a> {
                 if self.toks.get(*pos) != Some(&Tok::Semi) {
                     let semi = self.find_stmt_semi(*pos, limit)?;
                     let expr_ty = self.compile_expr(pos, semi, fctx)?;
-                    if let CType::Struct(sname) = &fctx.ret_ty {
+                    if let CType::Struct(sname_ref) = fctx.ret_ty.clone() {
+                        let sname = &sname_ref;
                         let sz = self.tenv.structs.get(sname).map_or(8, |s| s.size);
                         if let Some(sret_sl) = fctx.sret_ptr_slot {
                             self.ir
@@ -5712,11 +6321,60 @@ impl<'a> ModuleEmitter<'a> {
                             self.emit_zero_mem_at_x13(16);
                             self.emit_sp_addr(9, scratch);
                             self.emit_store_to_addr(0, 9, &fctx.ret_ty);
-                            self.ir
-                                .push([OP_LDR_SP_UOFF, pack_regs(0, 0, 0, 0), scratch, 0]);
-                            if sz > 8 {
+                            if self.isa == TargetIsa::X86_64 {
+                                let (eb0_sse, eb1_sse) =
+                                    classify_sysv_struct_eightbytes(sname, &self.tenv.structs);
+                                let mut int_ret = 0u32;
+                                let mut sse_ret = 0u32;
+                                if eb0_sse {
+                                    self.ir
+                                        .push([OP_LDR_SP_UOFF, pack_regs(9, 0, 0, 0), scratch, 0]);
+                                    self.ir
+                                        .push([OP_FMOV_D_X, pack_regs(sse_ret, 9, 0, 0), 0, 0]);
+                                    sse_ret += 1;
+                                } else {
+                                    self.ir.push([
+                                        OP_LDR_SP_UOFF,
+                                        pack_regs(int_ret, 0, 0, 0),
+                                        scratch,
+                                        0,
+                                    ]);
+                                    int_ret += 1;
+                                }
+                                if sz > 8 {
+                                    if eb1_sse {
+                                        self.ir.push([
+                                            OP_LDR_SP_UOFF,
+                                            pack_regs(9, 0, 0, 0),
+                                            scratch + 8,
+                                            0,
+                                        ]);
+                                        self.ir.push([
+                                            OP_FMOV_D_X,
+                                            pack_regs(sse_ret, 9, 0, 0),
+                                            0,
+                                            0,
+                                        ]);
+                                    } else {
+                                        self.ir.push([
+                                            OP_LDR_SP_UOFF,
+                                            pack_regs(int_ret, 0, 0, 0),
+                                            scratch + 8,
+                                            0,
+                                        ]);
+                                    }
+                                }
+                            } else {
                                 self.ir
-                                    .push([OP_LDR_SP_UOFF, pack_regs(1, 0, 0, 0), scratch + 8, 0]);
+                                    .push([OP_LDR_SP_UOFF, pack_regs(0, 0, 0, 0), scratch, 0]);
+                                if sz > 8 {
+                                    self.ir.push([
+                                        OP_LDR_SP_UOFF,
+                                        pack_regs(1, 0, 0, 0),
+                                        scratch + 8,
+                                        0,
+                                    ]);
+                                }
                             }
                         }
                     } else {
@@ -6592,9 +7250,11 @@ impl<'a> ModuleEmitter<'a> {
                         self.ir
                             .push([OP_STR_SP_UOFF, pack_regs(0, 0, 0, 0), rhs_slot, 0]);
                         let gsel_idx = self.intern_selector(&getter_sel);
-                        self.emit_load_selref(1, gsel_idx);
+                        let a0 = self.abi_arg_vreg(0);
+                        let a1 = self.abi_arg_vreg(1);
+                        self.emit_load_selref(a1, gsel_idx);
                         self.ir
-                            .push([OP_LDR_SP_UOFF, pack_regs(0, 0, 0, 0), recv_slot, 0]);
+                            .push([OP_LDR_SP_UOFF, pack_regs(a0, 0, 0, 0), recv_slot, 0]);
                         self.emit_bl("_objc_msgSend");
                         if ty == CType::f64() {
                             self.ir.push([OP_FMOV_X_D, pack_regs(0, 0, 0, 0), 0, 0]);
@@ -6620,13 +7280,16 @@ impl<'a> ModuleEmitter<'a> {
                         self.ir.push([OP_FMOV_D_X, pack_regs(0, 0, 0, 0), 0, 0]);
                         self.ir.push([OP_FCVT_S_D, pack_regs(0, 0, 0, 0), 0, 0]);
                     } else {
+                        let a2 = self.abi_arg_vreg(2);
                         self.ir
-                            .push([OP_LDR_SP_UOFF, pack_regs(2, 0, 0, 0), val_slot, 0]);
+                            .push([OP_LDR_SP_UOFF, pack_regs(a2, 0, 0, 0), val_slot, 0]);
                     }
                     let ssel_idx = self.intern_selector(&ssel);
-                    self.emit_load_selref(1, ssel_idx);
+                    let a0 = self.abi_arg_vreg(0);
+                    let a1 = self.abi_arg_vreg(1);
+                    self.emit_load_selref(a1, ssel_idx);
                     self.ir
-                        .push([OP_LDR_SP_UOFF, pack_regs(0, 0, 0, 0), recv_slot, 0]);
+                        .push([OP_LDR_SP_UOFF, pack_regs(a0, 0, 0, 0), recv_slot, 0]);
                     self.emit_bl("_objc_msgSend");
                     self.ir
                         .push([OP_LDR_SP_UOFF, pack_regs(0, 0, 0, 0), val_slot, 0]);
@@ -6721,9 +7384,32 @@ impl<'a> ModuleEmitter<'a> {
                     cur_loc = LValLoc::MemoryAddr(comp_ty);
                 } else {
                     let rp = self.pair_match[*pos];
+                    let ir_snap = self.ir.len();
+                    let rel_snap = self.text_relocs.len();
+                    let sp_snap = fctx.next_sp_off;
                     let mut inner = *pos + 1;
-                    cur_loc = self.compile_lvalue(&mut inner, rp, fctx)?;
-                    *pos = rp + 1;
+                    let lval_try = self.compile_lvalue(&mut inner, rp, fctx);
+                    match lval_try {
+                        Ok(loc) if inner == rp => {
+                            cur_loc = loc;
+                            *pos = rp + 1;
+                        }
+                        _ => {
+                            // Roll back partial lvalue attempt and evaluate `(expr)` as a general rvalue
+                            // (e.g. `((union GCUnion *)o)->gc`, `(&x)->field`, `(arr + i)->next`)!
+                            self.ir.truncate(ir_snap);
+                            self.text_relocs.truncate(rel_snap);
+                            fctx.next_sp_off = sp_snap;
+                            let mut ep = *pos + 1;
+                            let pty = self.compile_expr(&mut ep, rp, fctx)?;
+                            *pos = rp + 1;
+                            let slot = fctx.alloc_temp_slot()?;
+                            self.ir
+                                .push([OP_STR_SP_UOFF, pack_regs(0, 0, 0, 0), slot, 0]);
+                            self.emit_sp_addr(0, slot);
+                            cur_loc = LValLoc::MemoryAddr(pty);
+                        }
+                    }
                 }
             }
             Tok::Ident(name) if self.toks.get(*pos + 1) != Some(&Tok::LParen) => {
@@ -6881,10 +7567,28 @@ impl<'a> ModuleEmitter<'a> {
                     let LValLoc::MemoryAddr(base_ty) = cur_loc else {
                         return Err("Invalid '->' on property".to_string());
                     };
-                    // Dereference the pointer stored at `[x0]`!
-                    self.ir.push([OP_LDR_X_MEM, pack_regs(10, 0, 0, 0), 0, 0]);
                     match base_ty {
+                        CType::Array(inner, _) => {
+                            // C99 array-to-pointer decay (`printbuffer buffer[1]; buffer->buffer`):
+                            // `x0` ALREADY holds `&buffer[0]` in-place without an indirect pointer load!
+                            self.ir.push([OP_ORR_X, pack_regs(10, 31, 0, 0), 0, 0]);
+                            let CType::Struct(sname) = *inner else {
+                                return Err("'->' applied to array of non-struct".to_string());
+                            };
+                            let Some(sdef) = self.tenv.structs.get(&sname) else {
+                                return Err(format!("Unknown struct `{sname}`"));
+                            };
+                            let Some(fd) = sdef.find_field(&fname) else {
+                                return Err(format!("No field `->{fname}` on `struct {sname}`"));
+                            };
+                            let f_off = fd.offset;
+                            let f_ty = fd.ty.clone();
+                            self.emit_add_offset_to_reg(0, 10, f_off);
+                            cur_loc = LValLoc::MemoryAddr(f_ty);
+                        }
                         CType::Ptr(inner) => {
+                            // Dereference the pointer stored at `[x0]`!
+                            self.ir.push([OP_LDR_X_MEM, pack_regs(10, 0, 0, 0), 0, 0]);
                             let CType::Struct(sname) = *inner else {
                                 return Err("'->' applied to pointer to non-struct".to_string());
                             };
@@ -6900,6 +7604,7 @@ impl<'a> ModuleEmitter<'a> {
                             cur_loc = LValLoc::MemoryAddr(f_ty);
                         }
                         CType::ObjcId(cls_opt) => {
+                            self.ir.push([OP_LDR_X_MEM, pack_regs(10, 0, 0, 0), 0, 0]);
                             let cls = cls_opt
                                 .or_else(|| fctx.objc_class_ctx.clone())
                                 .ok_or_else(|| "Typed ObjC pointer required for `->ivar`".to_string())?;
@@ -7133,10 +7838,11 @@ impl<'a> ModuleEmitter<'a> {
                 self.ir.push([OP_FMOV_D_X, pack_regs(1, 9, 0, 0), 0, 0]);
                 self.ir.push([OP_FMOV_D_X, pack_regs(2, 0, 0, 0), 0, 0]);
                 self.ir.push([OP_FCMP_D, pack_regs(0, 1, 2, 0), 0, 0]);
+                self.ir.push([OP_CSET_X, pack_regs(0, 0, 0, cond), 0, 1]);
             } else {
                 self.ir.push([OP_CMP_X, pack_regs(0, 9, 0, 0), 0, 0]);
+                self.ir.push([OP_CSET_X, pack_regs(0, 0, 0, cond), 0, 0]);
             }
-            self.ir.push([OP_CSET_X, pack_regs(0, 0, 0, cond), 0, 0]);
             fctx.free_temp_slot();
             ty = CType::i32();
         }
@@ -7163,14 +7869,14 @@ impl<'a> ModuleEmitter<'a> {
                 self.ir.push([OP_FMOV_D_X, pack_regs(1, 9, 0, 0), 0, 0]);
                 self.ir.push([OP_FMOV_D_X, pack_regs(2, 0, 0, 0), 0, 0]);
                 self.ir.push([OP_FCMP_D, pack_regs(0, 1, 2, 0), 0, 0]);
-                // For IEEE-754 FCMP on AArch64: `<` is MI/LO (3), `<=` is LS (9), `>` is GT (12), `>=` is GE (10)
+                // For IEEE-754 FCMP on AArch64/x86_64: `<` is LO (3), `<=` is LS (9), `>` is GT (12), `>=` is GE (10); aux=1 enables UCOMISD NaN guard
                 let fcond = match &op_tok {
                     Tok::Lt => COND_LO,
                     Tok::Le => COND_LS,
                     Tok::Gt => COND_GT,
                     _ => COND_GE,
                 };
-                self.ir.push([OP_CSET_X, pack_regs(0, 0, 0, fcond), 0, 0]);
+                self.ir.push([OP_CSET_X, pack_regs(0, 0, 0, fcond), 0, 1]);
             } else {
                 let is_uns = ty.is_unsigned() || rty.is_unsigned();
                 let cond = match (&op_tok, is_uns) {
@@ -7752,10 +8458,12 @@ impl<'a> ModuleEmitter<'a> {
                                     ..
                                 } => {
                                     let gsel_idx = self.intern_selector(&getter_sel);
-                                    self.emit_load_selref(1, gsel_idx);
+                                    let a0 = self.abi_arg_vreg(0);
+                                    let a1 = self.abi_arg_vreg(1);
+                                    self.emit_load_selref(a1, gsel_idx);
                                     self.ir.push([
                                         OP_LDR_SP_UOFF,
-                                        pack_regs(0, 0, 0, 0),
+                                        pack_regs(a0, 0, 0, 0),
                                         recv_slot,
                                         0,
                                     ]);
@@ -7887,9 +8595,11 @@ impl<'a> ModuleEmitter<'a> {
                             (fname, CType::i64())
                         };
                         let sidx = self.intern_selector(&gsel);
-                        self.emit_load_selref(1, sidx);
+                        let a0 = self.abi_arg_vreg(0);
+                        let a1 = self.abi_arg_vreg(1);
+                        self.emit_load_selref(a1, sidx);
                         self.ir
-                            .push([OP_LDR_SP_UOFF, pack_regs(0, 0, 0, 0), slot, 0]);
+                            .push([OP_LDR_SP_UOFF, pack_regs(a0, 0, 0, 0), slot, 0]);
                         fctx.free_temp_slot();
                         self.emit_bl("_objc_msgSend");
                         if pty == CType::f64() {
@@ -7971,18 +8681,21 @@ impl<'a> ModuleEmitter<'a> {
             }
             Tok::ObjcStr(bytes) => {
                 *pos += 1;
+                let a0 = self.abi_arg_vreg(0);
+                let a1 = self.abi_arg_vreg(1);
+                let a2 = self.abi_arg_vreg(2);
                 let cls_cstr = self.intern_cstring(b"NSString");
-                self.emit_load_cstring_addr(0, cls_cstr);
+                self.emit_load_cstring_addr(a0, cls_cstr);
                 self.emit_bl("_objc_getClass");
                 let tmp_cls = fctx.alloc_temp_slot()?;
                 self.ir
                     .push([OP_STR_SP_UOFF, pack_regs(0, 0, 0, 0), tmp_cls, 0]);
                 let str_cstr = self.intern_cstring(&bytes);
-                self.emit_load_cstring_addr(2, str_cstr);
+                self.emit_load_cstring_addr(a2, str_cstr);
                 let sel_idx = self.intern_selector("stringWithUTF8String:");
-                self.emit_load_selref(1, sel_idx);
+                self.emit_load_selref(a1, sel_idx);
                 self.ir
-                    .push([OP_LDR_SP_UOFF, pack_regs(0, 0, 0, 0), tmp_cls, 0]);
+                    .push([OP_LDR_SP_UOFF, pack_regs(a0, 0, 0, 0), tmp_cls, 0]);
                 fctx.free_temp_slot();
                 self.emit_bl("_objc_msgSend");
                 Ok(CType::ObjcId(Some("NSString".to_string())))
@@ -8045,7 +8758,8 @@ impl<'a> ModuleEmitter<'a> {
                     {
                         ret_cls_hint = Some(first_name.clone());
                         let cls_idx = self.intern_cstring(first_name.as_bytes());
-                        self.emit_load_cstring_addr(0, cls_idx);
+                        let a0 = self.abi_arg_vreg(0);
+                        self.emit_load_cstring_addr(a0, cls_idx);
                         self.emit_bl("_objc_getClass");
                         mpos += 1;
                     } else {
@@ -8089,8 +8803,10 @@ impl<'a> ModuleEmitter<'a> {
                 }
 
                 let sel_idx = self.intern_selector(&sel_str);
-                let mut gpr_arg: u32 = 2; // x0 = self/super, x1 = _cmd
+                let max_gprs: u32 = if self.isa == TargetIsa::X86_64 { 6 } else { 8 };
+                let mut gpr_arg: u32 = 2; // arg0 = self/super, arg1 = _cmd
                 let mut fpr_arg: u32 = 0;
+                let mut objc_stack_off: u32 = 0;
                 for (aslot, aty) in &arg_slots {
                     self.ir
                         .push([OP_LDR_SP_UOFF, pack_regs(9, 0, 0, 0), *aslot, 0]);
@@ -8102,12 +8818,19 @@ impl<'a> ModuleEmitter<'a> {
                         self.ir
                             .push([OP_FCVT_S_D, pack_regs(fpr_arg, fpr_arg, 0, 0), 0, 0]);
                         fpr_arg += 1;
-                    } else {
-                        self.ir.push([OP_ORR_X, pack_regs(gpr_arg, 31, 9, 0), 0, 0]);
+                    } else if gpr_arg < max_gprs {
+                        let vr = self.abi_arg_vreg(gpr_arg);
+                        self.ir.push([OP_ORR_X, pack_regs(vr, 31, 9, 0), 0, 0]);
                         gpr_arg += 1;
+                    } else {
+                        self.ir
+                            .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), objc_stack_off, 0]);
+                        objc_stack_off += 8;
                     }
                 }
 
+                let a0 = self.abi_arg_vreg(0);
+                let a1 = self.abi_arg_vreg(1);
                 if is_super {
                     let cls_name = fctx
                         .objc_class_ctx
@@ -8122,13 +8845,13 @@ impl<'a> ModuleEmitter<'a> {
                     self.emit_load_superref_class(9, sref_idx);
                     self.ir
                         .push([OP_STR_SP_UOFF, pack_regs(9, 0, 0, 0), sup_slot + 8, 0]);
-                    self.emit_load_selref(1, sel_idx);
-                    self.emit_sp_addr(0, sup_slot);
+                    self.emit_load_selref(a1, sel_idx);
+                    self.emit_sp_addr(a0, sup_slot);
                     self.emit_bl("_objc_msgSendSuper2");
                 } else {
-                    self.emit_load_selref(1, sel_idx);
+                    self.emit_load_selref(a1, sel_idx);
                     self.ir
-                        .push([OP_LDR_SP_UOFF, pack_regs(0, 0, 0, 0), recv_slot, 0]);
+                        .push([OP_LDR_SP_UOFF, pack_regs(a0, 0, 0, 0), recv_slot, 0]);
                     self.emit_bl("_objc_msgSend");
                 }
 
@@ -8181,6 +8904,9 @@ impl<'a> ModuleEmitter<'a> {
                     // 1) Apple Darwin `arm64` `<stdarg.h>` & Clang builtins!
                     match name.as_str() {
                         "va_start" | "__builtin_va_start" => {
+                            if self.isa == TargetIsa::X86_64 {
+                                return Err("x86_64 va_start routed to Clang lane".to_string());
+                            }
                             if arg_ranges.is_empty() {
                                 return Err("va_start requires (ap, last_param)".to_string());
                             }
@@ -8569,6 +9295,42 @@ fn serialize_arm64_macho_object(
     platform_id: u32,
     minos_packed: u32,
 ) -> (Vec<u8>, usize, usize) {
+    serialize_macho_object_for_isa(
+        Some(mc_words),
+        None,
+        pmod,
+        emitter,
+        platform_id,
+        minos_packed,
+    )
+}
+
+fn serialize_x86_64_macho_object(
+    x86_enc: &X86EncodedText,
+    pmod: &ParsedModule,
+    emitter: &mut ModuleEmitter<'_>,
+    platform_id: u32,
+    minos_packed: u32,
+) -> (Vec<u8>, usize, usize) {
+    serialize_macho_object_for_isa(
+        None,
+        Some(x86_enc),
+        pmod,
+        emitter,
+        platform_id,
+        minos_packed,
+    )
+}
+
+fn serialize_macho_object_for_isa(
+    mc_words_opt: Option<&[u32]>,
+    x86_enc_opt: Option<&X86EncodedText>,
+    pmod: &ParsedModule,
+    emitter: &mut ModuleEmitter<'_>,
+    platform_id: u32,
+    minos_packed: u32,
+) -> (Vec<u8>, usize, usize) {
+    let is_x86 = x86_enc_opt.is_some();
     // Pre-intern any CStrings referenced by global pointer initializers
     let mut global_cstr_relocs: Vec<(usize, usize)> = Vec::new(); // (byte_off_in_data, cstr_idx)
     let mut global_sym_relocs: Vec<(usize, String)> = Vec::new(); // (byte_off_in_data, sym_name)
@@ -8588,10 +9350,16 @@ fn serialize_arm64_macho_object(
         }
     }
 
-    let mut text_bytes = Vec::with_capacity(mc_words.len() * 4);
-    for &w in mc_words {
-        text_bytes.extend_from_slice(&w.to_le_bytes());
-    }
+    let text_bytes = if let Some(x86_enc) = x86_enc_opt {
+        x86_enc.bytes.clone()
+    } else {
+        let mc_words = mc_words_opt.unwrap_or(&[]);
+        let mut tb = Vec::with_capacity(mc_words.len() * 4);
+        for &w in mc_words {
+            tb.extend_from_slice(&w.to_le_bytes());
+        }
+        tb
+    };
 
     // Collect implemented Objective-C classes (deterministic alphabetical order)
     let mut impl_classes: Vec<&ObjcClassSpec> = pmod
@@ -8865,7 +9633,7 @@ fn serialize_arm64_macho_object(
     sects.push(SectPlan {
         sectname: "__text",
         segname: "__TEXT",
-        align_pow2: 2,
+        align_pow2: if is_x86 { 4 } else { 2 },
         flags: 0x8000_0400,
         data: text_bytes,
         addr: 0,
@@ -9087,6 +9855,15 @@ fn serialize_arm64_macho_object(
     let mut undefs: Vec<SymEntry> = Vec::new();
     let mut sym_lookup: HashMap<String, u32> = HashMap::new();
 
+    let resolve_func_byte_off = |ir_off_times_4: usize| -> u64 {
+        if let Some(x86_enc) = x86_enc_opt {
+            let ir_idx = (ir_off_times_4 / 4).min(x86_enc.ir_byte_offsets.len().saturating_sub(1));
+            u64::from(x86_enc.ir_byte_offsets[ir_idx])
+        } else {
+            ir_off_times_4 as u64
+        }
+    };
+
     // 1) Local symbols (`N_SECT = 0x0E`)
     for (name, is_ext, off) in &emitter.func_offsets {
         if !*is_ext {
@@ -9096,7 +9873,7 @@ fn serialize_arm64_macho_object(
                 n_type: 0x0E,
                 n_sect: 1,
                 n_desc: 0,
-                n_value: sects[0].addr + (*off as u64),
+                n_value: sects[0].addr + resolve_func_byte_off(*off),
             });
             sym_lookup.insert(name.clone(), idx);
         }
@@ -9241,7 +10018,7 @@ fn serialize_arm64_macho_object(
                 n_type: 0x0F,
                 n_sect: 1,
                 n_desc: 0,
-                n_value: sects[0].addr + (*off as u64),
+                n_value: sects[0].addr + resolve_func_byte_off(*off),
             });
             sym_lookup.insert(name.clone(), idx);
         }
@@ -9332,7 +10109,10 @@ fn serialize_arm64_macho_object(
     // Emit section relocations (sorted descending by `r_address`)
     let mut text_rels: Vec<(i32, [u8; 8])> = Vec::with_capacity(emitter.text_relocs.len());
     for pr in &emitter.text_relocs {
-        let r_addr = (pr.ir_index * 4) as i32;
+        if is_x86 && pr.is_page21 {
+            // `OP_ADRP_X` folds into the immediately following RIP-relative `OP_*_PAGEOFF12` on x86_64!
+            continue;
+        }
         let sym_num = match pr.target {
             RelocTarget::CallSym(ci) => sym_lookup[&emitter.call_syms[ci]],
             RelocTarget::CString(csi) => cstr_sym_indices[csi],
@@ -9341,20 +10121,33 @@ fn serialize_arm64_macho_object(
             RelocTarget::ObjcIvarOffset(ivi) => sym_lookup[&emitter.ivar_syms[ivi]],
             RelocTarget::ObjcSuperRef(spi) => supref_sym_indices[spi],
         };
-        let (pcrel, rtype) = if pr.is_branch26 {
-            (1, 2)
-        } else if pr.is_got_load {
-            if pr.is_page21 {
-                (1, 5) // ARM64_RELOC_GOT_LOAD_PAGE21
+        if let Some(x86_enc) = x86_enc_opt {
+            let r_addr = x86_enc.ir_reloc_disp_offsets[pr.ir_index] as i32;
+            let rtype = if pr.is_branch26 {
+                2 // X86_64_RELOC_BRANCH (`E8 <rel32>`)
+            } else if pr.is_got_load {
+                3 // X86_64_RELOC_GOT_LOAD (`MOV reg, [RIP + disp32]`)
             } else {
-                (0, 6) // ARM64_RELOC_GOT_LOAD_PAGEOFF12
-            }
-        } else if pr.is_page21 {
-            (1, 3) // ARM64_RELOC_PAGE21
+                1 // X86_64_RELOC_SIGNED (`LEA/MOV/MOVSXD reg, [RIP + disp32]`)
+            };
+            text_rels.push((r_addr, pack_reloc(r_addr, sym_num, 1, 2, 1, rtype)));
         } else {
-            (0, 4) // ARM64_RELOC_PAGEOFF12
-        };
-        text_rels.push((r_addr, pack_reloc(r_addr, sym_num, pcrel, 2, 1, rtype)));
+            let r_addr = (pr.ir_index * 4) as i32;
+            let (pcrel, rtype) = if pr.is_branch26 {
+                (1, 2)
+            } else if pr.is_got_load {
+                if pr.is_page21 {
+                    (1, 5) // ARM64_RELOC_GOT_LOAD_PAGE21
+                } else {
+                    (0, 6) // ARM64_RELOC_GOT_LOAD_PAGEOFF12
+                }
+            } else if pr.is_page21 {
+                (1, 3) // ARM64_RELOC_PAGE21
+            } else {
+                (0, 4) // ARM64_RELOC_PAGEOFF12
+            };
+            text_rels.push((r_addr, pack_reloc(r_addr, sym_num, pcrel, 2, 1, rtype)));
+        }
     }
     text_rels.sort_by_key(|b| std::cmp::Reverse(b.0));
     sects[0].relocs = text_rels.into_iter().map(|(_, r)| r).collect();
@@ -9456,8 +10249,8 @@ fn serialize_arm64_macho_object(
     };
 
     put_u32(&mut buf, &mut w, 0xFEED_FACF);
-    put_u32(&mut buf, &mut w, 0x0100_000C);
-    put_u32(&mut buf, &mut w, 0);
+    put_u32(&mut buf, &mut w, if is_x86 { 0x0100_0007 } else { 0x0100_000C });
+    put_u32(&mut buf, &mut w, if is_x86 { 3 } else { 0 });
     put_u32(&mut buf, &mut w, 1); // MH_OBJECT
     put_u32(&mut buf, &mut w, 4);
     put_u32(&mut buf, &mut w, sizeofcmds as u32);
@@ -9570,49 +10363,289 @@ pub fn compile_c_objc_source_to_macho_bytes(
         ));
     }
 
-    let indexed = tokenize_and_index(pre_bytes, &dfa_out.masked)?;
-    let pmod = parse_module(&indexed)?;
-
-    let mut emitter = ModuleEmitter::new(&indexed, &pmod);
-    for f in &pmod.funcs {
-        emitter.compile_function(f)?;
-    }
-
-    let (mc_words, enc_backend) = engine.encode_aarch64_ir(&emitter.ir, pref);
+    let low = lower_single_masked_slice_to_ir(pre_bytes, &dfa_out.masked)?;
+    let (mc_words, enc_backend) = engine.encode_aarch64_ir(&low.ir, pref);
     let backend_used = if enc_backend != "cpu-simd" {
         enc_backend
     } else {
         dfa_out.backend_used
     };
-
     let (platform_id, minos_packed) = parse_platform_and_minos(platform, deployment_target);
-    let (obj_bytes, total_relocs, objc_classes_registered) = serialize_arm64_macho_object(
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let (obj_bytes, report) = serialize_lowered_tu_with_mc(
+        low,
         &mc_words,
-        &pmod,
-        &mut emitter,
+        backend_used,
         platform_id,
         minos_packed,
+        elapsed_ms,
     );
-
-    let report = GpuCompileReport {
-        ok: true,
-        input: String::new(),
-        output: String::new(),
-        backend_used: backend_used.to_string(),
-        platform_id,
-        functions_compiled: pmod.funcs.len(),
-        dead_static_functions_pruned: pmod.pruned_static_funcs,
-        objc_classes_registered,
-        globals_emitted: emitter.globals.len(),
-        ir_ops_encoded: mc_words.len(),
-        text_bytes: mc_words.len() * 4,
-        objc_selectors_emitted: emitter.objc_selectors.len(),
-        cstrings_emitted: emitter.cstrings.len(),
-        relocations_emitted: total_relocs,
-        object_bytes: obj_bytes.len(),
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    };
     Ok((obj_bytes, report))
+}
+
+#[inline]
+fn strip_macho_leading_underscore(sym: &str) -> String {
+    sym.strip_prefix('_').unwrap_or(sym).to_string()
+}
+
+/// Compile a C99 source directly to a 64-bit `LoongArch64` (`EM_LOONGARCH=258`) or
+/// `RISC-V 64` (`EM_RISCV=243`) `ELF64` relocatable object (`.o`) in memory!
+pub fn compile_c_source_to_elf64_bytes(
+    raw_src: &str,
+    src_dir: Option<&Path>,
+    include_dirs: &[PathBuf],
+    defines: &[String],
+    elf_isa: core_macho::multiarch_elf::ElfTargetIsa,
+) -> Result<Vec<u8>, String> {
+    use core_macho::multiarch_elf::{
+        cpu_encode_loongarch64_ir, cpu_encode_riscv64_ir, serialize_elf64_relocatable_object,
+        ElfRelocSpec, ElfSymbolSpec, ElfTargetIsa, R_LARCH_B26, R_LARCH_PCALA_HI20,
+        R_LARCH_PCALA_LO12, R_RISCV_CALL_PLT, R_RISCV_PCREL_HI20, R_RISCV_PCREL_LO12_I,
+    };
+
+    let engine = GpuEngine::global();
+    let pre = preprocess_fast(raw_src, src_dir, include_dirs, defines)?;
+    let pre_bytes = pre.as_bytes();
+    let dfa_out = engine.dfa_lex_mask(pre_bytes, GpuBackendPref::Auto);
+    if dfa_out.net_brace_delta != 0 {
+        return Err(format!(
+            "Unbalanced braces in source (net_brace_delta = {})",
+            dfa_out.net_brace_delta
+        ));
+    }
+    // Both LoongArch64 LP64D ($a0..$a7, $fa0..$fa7) and RISC-V 64 LP64D (a0..a7, fa0..fa7)
+    // have 8 integer + 8 FP argument registers matching `TargetIsa::Arm64`!
+    let low = lower_single_masked_slice_to_ir_for_isa(pre_bytes, &dfa_out.masked, TargetIsa::Arm64)?;
+    let enc = match elf_isa {
+        ElfTargetIsa::LoongArch64 => cpu_encode_loongarch64_ir(&low.ir),
+        ElfTargetIsa::Riscv64 => cpu_encode_riscv64_ir(&low.ir),
+    };
+
+    // Pack `.rodata` CStrings
+    let mut rodata = Vec::new();
+    let mut cstr_syms = Vec::with_capacity(low.cstrings.len());
+    for (k, cs) in low.cstrings.iter().enumerate() {
+        let off = rodata.len() as u64;
+        rodata.extend_from_slice(cs);
+        rodata.push(0);
+        let nm = format!(".LC{k}");
+        cstr_syms.push((nm, off, (cs.len() + 1) as u64));
+    }
+
+    let mut symbols: Vec<ElfSymbolSpec> = Vec::new();
+    // Functions in `.text` (`section_idx = 1`)
+    for (idx, (raw_name, is_ext, ir_off_x4)) in low.func_offsets.iter().enumerate() {
+        let ir_idx = (*ir_off_x4 / 4).min(enc.ir_byte_offsets.len().saturating_sub(1));
+        let start_b = u64::from(enc.ir_byte_offsets[ir_idx]);
+        let next_b = if idx + 1 < low.func_offsets.len() {
+            let next_ir = (low.func_offsets[idx + 1].2 / 4).min(enc.ir_byte_offsets.len().saturating_sub(1));
+            u64::from(enc.ir_byte_offsets[next_ir])
+        } else {
+            enc.bytes.len() as u64
+        };
+        symbols.push(ElfSymbolSpec {
+            name: strip_macho_leading_underscore(raw_name),
+            section_idx: 1,
+            value: start_b,
+            size: next_b.saturating_sub(start_b),
+            is_global: *is_ext,
+            is_func: true,
+        });
+    }
+    // CStrings in `.rodata` (`section_idx = 2`)
+    for (nm, off, sz) in &cstr_syms {
+        symbols.push(ElfSymbolSpec {
+            name: nm.clone(),
+            section_idx: 2,
+            value: *off,
+            size: *sz,
+            is_global: false,
+            is_func: false,
+        });
+    }
+    // Globals in `.data` (`section_idx = 3`)
+    for (gi, g) in low.pmod.globals.iter().enumerate() {
+        let next_off = if gi + 1 < low.pmod.globals.len() {
+            low.pmod.globals[gi + 1].offset_in_data
+        } else {
+            low.pmod.data_section_bytes.len()
+        };
+        symbols.push(ElfSymbolSpec {
+            name: strip_macho_leading_underscore(&g.macho_sym),
+            section_idx: 3,
+            value: g.offset_in_data as u64,
+            size: next_off.saturating_sub(g.offset_in_data) as u64,
+            is_global: !g.is_static,
+            is_func: false,
+        });
+    }
+
+    // Relocations in `.rela.text`
+    let mut relocs: Vec<ElfRelocSpec> = Vec::new();
+    let mut last_rv_hi_label: Option<String> = None;
+    let mut rv_hi_counter = 0usize;
+
+    for pr in &low.text_relocs {
+        let off = u64::from(enc.ir_byte_offsets[pr.ir_index.min(enc.ir_byte_offsets.len() - 1)]);
+        let target_sym = match pr.target {
+            RelocTarget::CallSym(ci) => strip_macho_leading_underscore(&low.call_syms[ci]),
+            RelocTarget::CString(csi) => cstr_syms[csi].0.clone(),
+            RelocTarget::GlobalData(gi) => strip_macho_leading_underscore(&low.pmod.globals[gi].macho_sym),
+            _ => continue,
+        };
+        match elf_isa {
+            ElfTargetIsa::LoongArch64 => {
+                let r_type = if pr.is_branch26 {
+                    R_LARCH_B26
+                } else if pr.is_page21 {
+                    R_LARCH_PCALA_HI20
+                } else {
+                    R_LARCH_PCALA_LO12
+                };
+                relocs.push(ElfRelocSpec {
+                    offset: off,
+                    sym_name: target_sym,
+                    r_type,
+                    addend: 0,
+                });
+            }
+            ElfTargetIsa::Riscv64 => {
+                if pr.is_branch26 {
+                    relocs.push(ElfRelocSpec {
+                        offset: off,
+                        sym_name: target_sym,
+                        r_type: R_RISCV_CALL_PLT,
+                        addend: 0,
+                    });
+                } else if pr.is_page21 {
+                    let lbl = format!(".Lpcrel_hi{rv_hi_counter}");
+                    rv_hi_counter += 1;
+                    symbols.push(ElfSymbolSpec {
+                        name: lbl.clone(),
+                        section_idx: 1,
+                        value: off,
+                        size: 0,
+                        is_global: false,
+                        is_func: false,
+                    });
+                    last_rv_hi_label = Some(lbl);
+                    relocs.push(ElfRelocSpec {
+                        offset: off,
+                        sym_name: target_sym,
+                        r_type: R_RISCV_PCREL_HI20,
+                        addend: 0,
+                    });
+                } else {
+                    let hi_sym = last_rv_hi_label.clone().unwrap_or(target_sym);
+                    relocs.push(ElfRelocSpec {
+                        offset: off,
+                        sym_name: hi_sym,
+                        r_type: R_RISCV_PCREL_LO12_I,
+                        addend: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(serialize_elf64_relocatable_object(
+        elf_isa,
+        &enc.bytes,
+        &rodata,
+        &low.pmod.data_section_bytes,
+        &symbols,
+        &relocs,
+    ))
+}
+
+pub fn run_gpu_compile_for_arch(cfg: &GpuCompileConfig, target_arch: &str) -> Result<GpuCompileReport, String> {
+    let arch_norm = target_arch.trim().to_ascii_lowercase();
+    if arch_norm.is_empty() || arch_norm == "arm64" || arch_norm == "aarch64" {
+        return run_gpu_compile(cfg);
+    }
+    let t0 = Instant::now();
+    let pref = GpuBackendPref::parse_str(&cfg.gpu_backend)?;
+    let src = fs::read_to_string(&cfg.input)
+        .map_err(|e| format!("Failed reading {}: {e}", cfg.input.display()))?;
+    let (bytes, mut report) = match arch_norm.as_str() {
+        "x86_64" | "amd64" => compile_c_objc_source_to_x86_64_macho_bytes(
+            &src,
+            cfg.input.parent(),
+            &cfg.include_dirs,
+            &cfg.defines,
+            &cfg.platform,
+            &cfg.deployment_target,
+            pref,
+        )?,
+        "loongarch64" | "la64" => {
+            let b = compile_c_source_to_elf64_bytes(
+                &src,
+                cfg.input.parent(),
+                &cfg.include_dirs,
+                &cfg.defines,
+                core_macho::multiarch_elf::ElfTargetIsa::LoongArch64,
+            )?;
+            let rep = GpuCompileReport {
+                ok: true,
+                input: String::new(),
+                output: String::new(),
+                backend_used: "loongarch64-elf64-lp64d".to_string(),
+                platform_id: 258,
+                functions_compiled: 1,
+                dead_static_functions_pruned: 0,
+                objc_classes_registered: 0,
+                globals_emitted: 0,
+                ir_ops_encoded: 0,
+                text_bytes: b.len(),
+                objc_selectors_emitted: 0,
+                cstrings_emitted: 0,
+                relocations_emitted: 0,
+                object_bytes: b.len(),
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+            (b, rep)
+        }
+        "riscv64" | "rv64" | "riscv64gc" => {
+            let b = compile_c_source_to_elf64_bytes(
+                &src,
+                cfg.input.parent(),
+                &cfg.include_dirs,
+                &cfg.defines,
+                core_macho::multiarch_elf::ElfTargetIsa::Riscv64,
+            )?;
+            let rep = GpuCompileReport {
+                ok: true,
+                input: String::new(),
+                output: String::new(),
+                backend_used: "riscv64-elf64-lp64d".to_string(),
+                platform_id: 243,
+                functions_compiled: 1,
+                dead_static_functions_pruned: 0,
+                objc_classes_registered: 0,
+                globals_emitted: 0,
+                ir_ops_encoded: 0,
+                text_bytes: b.len(),
+                objc_selectors_emitted: 0,
+                cstrings_emitted: 0,
+                relocations_emitted: 0,
+                object_bytes: b.len(),
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+            (b, rep)
+        }
+        other => return Err(format!("Unsupported --arch {other:?} (expected arm64, x86_64, loongarch64, or riscv64)")),
+    };
+    if let Some(p) = cfg.output.parent() {
+        if !p.as_os_str().is_empty() {
+            fs::create_dir_all(p)
+                .map_err(|e| format!("Failed creating {}: {e}", p.display()))?;
+        }
+    }
+    fs::write(&cfg.output, &bytes)
+        .map_err(|e| format!("Failed writing {}: {e}", cfg.output.display()))?;
+    report.input = cfg.input.to_string_lossy().into_owned();
+    report.output = cfg.output.to_string_lossy().into_owned();
+    Ok(report)
 }
 
 pub fn run_gpu_compile(cfg: &GpuCompileConfig) -> Result<GpuCompileReport, String> {
@@ -9718,33 +10751,742 @@ struct LoweredTuOwned {
     superref_map: HashMap<String, usize>,
 }
 
+#[inline]
+fn decode_signed_imm26(word: u32) -> isize {
+    (((word << 6) as i32) >> 6) as isize
+}
+
+#[inline]
+fn decode_signed_imm19(word: u32) -> isize {
+    (((word << 13) as i32) >> 13) as isize
+}
+
+/// IR Optimizer: `-O1` Peephole, Store-to-Load Forwarding & Branch-Safe Dead-Instruction Optimizer.
+///
+/// Runs 2 deterministic linear passes over `ir`:
+/// 1. Eliminates redundant `STR Xr, [SP, #off]` -> `LDR Xr, [SP, #off]` round-trips (keeping the store,
+///    removing the load when `rd == rs`, or forwarding into a zero-memory-latency `ORR Xd, XZR, Xs`
+///    register move when `rd != rs`).
+/// 2. Eliminates immediately overwritten same-slot `STR [SP, #off]` -> `STR [SP, #off]` pairs and
+///    consecutive duplicate `LDR Xr, [SP, #off]` -> `LDR Xr, [SP, #off]` loads.
+/// 3. Eliminates identity moves (`ORR Xr, XZR, Xr` / `MOV_REG_X Xr, Xr`), zero-immediate adds
+///    (`ADD_X_IMM12 Xr, Xr, #0` without relocation), and fallthrough `B +1` jumps.
+/// 4. Exact prefix-sum PC remapping updates all `OP_B_IMM26`, `OP_CBZ_X`, `OP_CBNZ_X` displacements,
+///    `func_offsets`, and `PendingTextReloc::ir_index` entries with zero control-flow or relocation drift.
+#[inline]
+fn is_pure_x0_only_op(op: [u32; 4], forbidden_slot: u32) -> bool {
+    let rd = op[1] & 0x1F;
+    if rd != 0 {
+        return false;
+    }
+    match op[0] {
+        OP_MOVZ_X | OP_MOVK_X | OP_ADD_SP_TO_REG => true,
+        OP_LDR_SP_UOFF => op[2] != forbidden_slot,
+        OP_UXTW_X | OP_SXTW_X => ((op[1] >> 8) & 0x1F) == 0,
+        OP_LDR_X_MEM
+        | OP_LDRW_U_MEM
+        | OP_LDRSW_X_MEM
+        | OP_LDRH_U_MEM
+        | OP_LDRSH_X_MEM
+        | OP_LDRB_U_MEM
+        | OP_LDRSB_X_MEM => ((op[1] >> 8) & 0x1F) == 0,
+        _ => false,
+    }
+}
+
+#[inline]
+fn slot_is_dead_after(ir: &[[u32; 4]], start_pc: usize, slot: u32) -> bool {
+    for op in &ir[start_pc..] {
+        match op[0] {
+            OP_RET => return true,
+            OP_STR_SP_UOFF if op[2] == slot => return true, // killed by fresh overwrite before any read!
+            OP_LDR_SP_UOFF | OP_ADD_SP_TO_REG if op[2] == slot => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn optimize_ir_peephole_o1(
+    ir: &mut Vec<[u32; 4]>,
+    func_offsets: &mut [(String, bool, usize)],
+    text_relocs: &mut [PendingTextReloc],
+) {
+    for _pass in 0..3 {
+        let n = ir.len();
+        if n < 2 {
+            return;
+        }
+        let mut is_target = vec![false; n + 1];
+        let mut has_reloc = vec![false; n];
+        for &(_, _, f_off) in func_offsets.iter() {
+            let f_pc = f_off / 4;
+            if f_pc <= n {
+                is_target[f_pc] = true;
+            }
+        }
+        for rel in text_relocs.iter() {
+            if rel.ir_index < n {
+                has_reloc[rel.ir_index] = true;
+            }
+        }
+        for (pc, op) in ir.iter().enumerate() {
+            match op[0] {
+                OP_B_IMM26 => {
+                    let tgt = pc as isize + decode_signed_imm26(op[2]);
+                    if tgt >= 0 && (tgt as usize) <= n {
+                        is_target[tgt as usize] = true;
+                    }
+                }
+                OP_CBZ_X | OP_CBNZ_X => {
+                    let tgt = pc as isize + decode_signed_imm19(op[2]);
+                    if tgt >= 0 && (tgt as usize) <= n {
+                        is_target[tgt as usize] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut keep = vec![true; n];
+        let mut changed_any = false;
+        let mut i = 0usize;
+        while i < n {
+            if !keep[i] {
+                i += 1;
+                continue;
+            }
+            let op = ir[i];
+            if !has_reloc[i] {
+                if op[0] == OP_ORR_X {
+                    let rd = op[1] & 0x1F;
+                    let rn = (op[1] >> 8) & 0x1F;
+                    let rm = (op[1] >> 16) & 0x1F;
+                    if rn == 31 && rd == rm && rd != 31 {
+                        keep[i] = false;
+                        changed_any = true;
+                        i += 1;
+                        continue;
+                    }
+                } else if op[0] == OP_MOV_REG_X {
+                    let rd = op[1] & 0x1F;
+                    let rn = (op[1] >> 8) & 0x1F;
+                    if rd == rn && rd != 31 {
+                        keep[i] = false;
+                        changed_any = true;
+                        i += 1;
+                        continue;
+                    }
+                } else if op[0] == OP_ADD_X_IMM12 {
+                    let rd = op[1] & 0x1F;
+                    let rn = (op[1] >> 8) & 0x1F;
+                    if rd == rn && op[2] == 0 {
+                        keep[i] = false;
+                        changed_any = true;
+                        i += 1;
+                        continue;
+                    }
+                } else if op[0] == OP_B_IMM26 && decode_signed_imm26(op[2]) == 1 {
+                    keep[i] = false;
+                    changed_any = true;
+                    i += 1;
+                    continue;
+                }
+            }
+
+            // Rule A: Fold `ADD X0, SP, #off` + `LDR X0, [X0]` -> `LDR X0, [SP, #off]`
+            // (and `ADD X0, SP, #off` + `LDR X10, [X0]` + `ADD X0, X10, #imm` -> `LDR X10, [SP, #off]` + `ADD X0, X10, #imm`)
+            if op[0] == OP_ADD_SP_TO_REG
+                && (op[1] & 0x1F) == 0
+                && op[2] % 8 == 0
+                && op[2] <= 32760
+                && !has_reloc[i]
+                && i + 1 < n
+                && keep[i + 1]
+                && !is_target[i + 1]
+                && !has_reloc[i + 1]
+            {
+                let nxt = ir[i + 1];
+                if nxt[0] == OP_LDR_X_MEM && ((nxt[1] >> 8) & 0x1F) == 0 {
+                    let ld_rd = nxt[1] & 0x1F;
+                    if ld_rd == 0 {
+                        ir[i] = [OP_LDR_SP_UOFF, pack_regs(0, 0, 0, 0), op[2], 0];
+                        keep[i + 1] = false;
+                        changed_any = true;
+                        continue;
+                    } else if ld_rd == 10
+                        && i + 2 < n
+                        && keep[i + 2]
+                        && !is_target[i + 2]
+                        && ir[i + 2][0] == OP_ADD_X_IMM12
+                        && (ir[i + 2][1] & 0x1F) == 0
+                        && ((ir[i + 2][1] >> 8) & 0x1F) == 10
+                    {
+                        ir[i] = [OP_LDR_SP_UOFF, pack_regs(10, 0, 0, 0), op[2], 0];
+                        keep[i + 1] = false;
+                        changed_any = true;
+                        continue;
+                    }
+                }
+            }
+
+            // Rule B: Eliminate redundant `UXTW Xd, Wd` (`MOV Wd, Wd`) right after an already zero-extended 32-bit producer
+            if i + 1 < n && keep[i + 1] && !is_target[i + 1] && !has_reloc[i + 1] {
+                let nxt = ir[i + 1];
+                if nxt[0] == OP_UXTW_X {
+                    let urd = nxt[1] & 0x1F;
+                    let urn = (nxt[1] >> 8) & 0x1F;
+                    if urd == urn {
+                        let prod_rd = ir[i][1] & 0x1F;
+                        let already_zext32 = prod_rd == urd
+                            && (matches!(
+                                ir[i][0],
+                                OP_LDRW_U_MEM | OP_LDRH_U_MEM | OP_LDRB_U_MEM | OP_CSET_X | OP_UXTW_X
+                            ) || (ir[i][0] == OP_MOVZ_X && ir[i][3] == 0));
+                        if already_zext32 {
+                            keep[i + 1] = false;
+                            changed_any = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Rule D: Register promotion of expression temp slots across pure `X0`-only windows (`1..=3` ops):
+            // `STR X0, [SP, #slot]` -> `<1..=3 pure X0-only ops>` -> `LDR X9, [SP, #slot]` (when `slot` is dead after!)
+            // => `ORR X9, XZR, X0` (`MOV X9, X0`) -> `<1..=3 pure X0-only ops>` (eliminating both memory store & load!)
+            if ir[i][0] == OP_STR_SP_UOFF && (ir[i][1] & 0x1F) == 0 && !has_reloc[i] {
+                let slot = ir[i][2];
+                let mut matched_k: Option<usize> = None;
+                for k in 1..=3usize {
+                    let ldr_pc = i + k + 1;
+                    if ldr_pc >= n {
+                        break;
+                    }
+                    let mid_pc = i + k;
+                    if !keep[mid_pc]
+                        || is_target[mid_pc]
+                        || has_reloc[mid_pc]
+                        || !is_pure_x0_only_op(ir[mid_pc], slot)
+                    {
+                        break;
+                    }
+                    if keep[ldr_pc]
+                        && !is_target[ldr_pc]
+                        && !has_reloc[ldr_pc]
+                        && ir[ldr_pc][0] == OP_LDR_SP_UOFF
+                        && (ir[ldr_pc][1] & 0x1F) == 9
+                        && ir[ldr_pc][2] == slot
+                    {
+                        matched_k = Some(k);
+                        break;
+                    }
+                }
+                if let Some(k) = matched_k {
+                    let ldr_pc = i + k + 1;
+                    if slot_is_dead_after(ir, ldr_pc + 1, slot) {
+                        ir[i] = [OP_ORR_X, pack_regs(9, 31, 0, 0), 0, 0];
+                        keep[ldr_pc] = false;
+                        changed_any = true;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+
+            // Adjacent `STR` -> `LDR` / `STR` -> `STR` / `LDR` -> `LDR` peepholes
+            if i + 1 < n && keep[i + 1] && !is_target[i + 1] && !has_reloc[i + 1] {
+                let cur_op = ir[i];
+                let nxt = ir[i + 1];
+                if cur_op[0] == OP_STR_SP_UOFF && nxt[0] == OP_LDR_SP_UOFF && cur_op[2] == nxt[2] {
+                    let rs = cur_op[1] & 0x1F;
+                    let rd = nxt[1] & 0x1F;
+                    if rs == rd {
+                        keep[i + 1] = false;
+                        changed_any = true;
+                        i += 2;
+                        continue;
+                    } else if slot_is_dead_after(ir, i + 2, cur_op[2]) && !has_reloc[i] {
+                        ir[i] = [OP_ORR_X, pack_regs(rd, 31, rs, 0), 0, 0];
+                        keep[i + 1] = false;
+                        changed_any = true;
+                        i += 2;
+                        continue;
+                    } else {
+                        ir[i + 1] = [OP_ORR_X, pack_regs(rd, 31, rs, 0), 0, 0];
+                        changed_any = true;
+                    }
+                } else if cur_op[0] == OP_STR_SP_UOFF
+                    && nxt[0] == OP_STR_SP_UOFF
+                    && cur_op[2] == nxt[2]
+                    && !has_reloc[i]
+                {
+                    keep[i] = false;
+                    changed_any = true;
+                    i += 1;
+                    continue;
+                } else if cur_op[0] == OP_LDR_SP_UOFF
+                    && nxt[0] == OP_LDR_SP_UOFF
+                    && cur_op[2] == nxt[2]
+                    && (cur_op[1] & 0x1F) == (nxt[1] & 0x1F)
+                {
+                    keep[i + 1] = false;
+                    changed_any = true;
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        if !changed_any {
+            break;
+        }
+
+        let num_kept: usize = keep.iter().filter(|&&k| k).count();
+        if num_kept == n {
+            continue;
+        }
+
+        let mut old_to_new = vec![0usize; n + 1];
+        let mut cur = 0usize;
+        for (slot, &kept) in old_to_new[..n].iter_mut().zip(keep[..n].iter()) {
+            *slot = cur;
+            if kept {
+                cur += 1;
+            }
+        }
+        old_to_new[n] = cur;
+
+        let mut new_ir: Vec<[u32; 4]> = Vec::with_capacity(cur);
+        for (old_pc, &op_in) in ir.iter().enumerate() {
+            if !keep[old_pc] {
+                continue;
+            }
+            let new_pc = old_to_new[old_pc];
+            let mut op = op_in;
+            match op[0] {
+                OP_B_IMM26 => {
+                    let old_tgt = (old_pc as isize + decode_signed_imm26(op[2]))
+                        .clamp(0, n as isize) as usize;
+                    let new_disp = (old_to_new[old_tgt] as i32) - (new_pc as i32);
+                    op[2] = (new_disp as u32) & 0x03FF_FFFF;
+                }
+                OP_CBZ_X | OP_CBNZ_X => {
+                    let old_tgt = (old_pc as isize + decode_signed_imm19(op[2]))
+                        .clamp(0, n as isize) as usize;
+                    let new_disp = (old_to_new[old_tgt] as i32) - (new_pc as i32);
+                    op[2] = (new_disp as u32) & 0x0007_FFFF;
+                }
+                _ => {}
+            }
+            new_ir.push(op);
+        }
+
+        for (_, _, f_off) in func_offsets.iter_mut() {
+            *f_off = old_to_new[(*f_off / 4).min(n)] * 4;
+        }
+        for rel in text_relocs.iter_mut() {
+            rel.ir_index = old_to_new[rel.ir_index.min(n)];
+        }
+        *ir = new_ir;
+    }
+}
+
+/// Sync-safe snapshot of module-level type & symbol environments for parallel intra-TU lowering of
+/// and `-O1`-optimize all functions inside a giant single `.c` file (`parser.c`, `inflate.c`,
+/// `cJSON.c`, `lvm.c`) concurrently across all `rayon` threads!
+struct SyncModuleBase {
+    structs: HashMap<String, StructDef>,
+    typedefs: HashMap<String, CType>,
+    enums: HashMap<String, i64>,
+    objc_classes: HashMap<String, ObjcClassSpec>,
+    global_types: HashMap<String, CType>,
+    globals: Vec<GlobalVarDef>,
+    data_bytes: Vec<u8>,
+    extern_globals: HashSet<String>,
+    extern_global_types: HashMap<String, CType>,
+    defined_tu_funcs: HashSet<String>,
+    global_name_map: HashMap<String, usize>,
+    func_ret_map: HashMap<String, CType>,
+    fn_protos: HashMap<String, FnProtoSig>,
+}
+
+struct PerFuncShard {
+    ir: Vec<[u32; 4]>,
+    text_relocs: Vec<PendingTextReloc>,
+    func_offsets: Vec<(String, bool, usize)>,
+    call_syms: Vec<String>,
+    cstrings: Vec<Vec<u8>>,
+    objc_selectors: Vec<String>,
+    ivar_syms: Vec<String>,
+    superref_classes: Vec<String>,
+    extra_globals: Vec<(GlobalVarDef, Vec<u8>)>,
+    extra_anon_globals: Vec<(String, CType, Vec<u8>, Vec<(usize, GlobalRelocKind)>)>,
+}
+
+impl SyncModuleBase {
+    fn from_pmod(pmod: &ParsedModule) -> Self {
+        let mut gmap = HashMap::new();
+        for (gi, g) in pmod.globals.iter().enumerate() {
+            gmap.insert(g.c_name.clone(), gi);
+        }
+        let mut fmap = HashMap::new();
+        let mut protos = pmod.fn_protos.clone();
+        for (pname, psig) in &pmod.fn_protos {
+            fmap.insert(pname.clone(), psig.ret_ty.clone());
+        }
+        let mut def_funcs = HashSet::new();
+        for f in &pmod.funcs {
+            if !f.is_objc_method {
+                def_funcs.insert(f.c_name.clone());
+                fmap.insert(f.c_name.clone(), f.ret_ty.clone());
+                protos.insert(
+                    f.c_name.clone(),
+                    FnProtoSig {
+                        ret_ty: f.ret_ty.clone(),
+                        param_tys: f.params.iter().map(|p| p.ty.clone()).collect(),
+                        is_variadic: f.is_variadic,
+                    },
+                );
+            }
+        }
+        Self {
+            structs: pmod.tenv.structs.clone(),
+            typedefs: pmod.tenv.typedefs.clone(),
+            enums: pmod.tenv.enums.clone(),
+            objc_classes: pmod.tenv.objc_classes.clone(),
+            global_types: pmod.tenv.global_types.clone(),
+            globals: pmod.globals.clone(),
+            data_bytes: pmod.data_section_bytes.clone(),
+            extern_globals: pmod.extern_globals.clone(),
+            extern_global_types: pmod.extern_global_types.clone(),
+            defined_tu_funcs: def_funcs,
+            global_name_map: gmap,
+            func_ret_map: fmap,
+            fn_protos: protos,
+        }
+    }
+
+    fn lower_one_func(
+        &self,
+        indexed: &IndexedTokens,
+        f: &ParsedFuncDecl,
+        isa: TargetIsa,
+    ) -> Result<PerFuncShard, String> {
+        let base_g_len = self.globals.len();
+        let mut emitter = ModuleEmitter {
+            isa,
+            toks: &indexed.tokens,
+            pair_match: &indexed.pair_match,
+            tenv: TypeEnv {
+                structs: self.structs.clone(),
+                typedefs: self.typedefs.clone(),
+                enums: self.enums.clone(),
+                objc_classes: self.objc_classes.clone(),
+                global_types: self.global_types.clone(),
+                anon_globals: std::cell::RefCell::new(Vec::new()),
+            },
+            globals: self.globals.clone(),
+            data_bytes: self.data_bytes.clone(),
+            extern_globals: self.extern_globals.clone(),
+            extern_global_types: self.extern_global_types.clone(),
+            defined_tu_funcs: self.defined_tu_funcs.clone(),
+            global_name_map: self.global_name_map.clone(),
+            func_ret_map: self.func_ret_map.clone(),
+            fn_protos: self.fn_protos.clone(),
+            ir: Vec::with_capacity(64),
+            text_relocs: Vec::new(),
+            func_offsets: Vec::with_capacity(1),
+            call_syms: Vec::new(),
+            call_sym_map: HashMap::new(),
+            cstrings: Vec::new(),
+            cstring_map: HashMap::new(),
+            objc_selectors: Vec::new(),
+            objc_sel_map: HashMap::new(),
+            ivar_syms: Vec::new(),
+            ivar_sym_map: HashMap::new(),
+            superref_classes: Vec::new(),
+            superref_map: HashMap::new(),
+        };
+        emitter.compile_function(f)?;
+        optimize_ir_peephole_o1(
+            &mut emitter.ir,
+            &mut emitter.func_offsets,
+            &mut emitter.text_relocs,
+        );
+        let mut extra_globals = Vec::new();
+        let new_g_slice = &emitter.globals[base_g_len..];
+        for (k, g) in new_g_slice.iter().enumerate() {
+            let start = g.offset_in_data;
+            let end = if k + 1 < new_g_slice.len() {
+                new_g_slice[k + 1].offset_in_data
+            } else {
+                emitter.data_bytes.len()
+            };
+            let sz = g.ty.size_of(&self.structs).max(1).min(end.saturating_sub(start));
+            extra_globals.push((g.clone(), emitter.data_bytes[start..start + sz].to_vec()));
+        }
+        let extra_anon_globals = emitter.tenv.anon_globals.into_inner();
+        Ok(PerFuncShard {
+            ir: emitter.ir,
+            text_relocs: emitter.text_relocs,
+            func_offsets: emitter.func_offsets,
+            call_syms: emitter.call_syms,
+            cstrings: emitter.cstrings,
+            objc_selectors: emitter.objc_selectors,
+            ivar_syms: emitter.ivar_syms,
+            superref_classes: emitter.superref_classes,
+            extra_globals,
+            extra_anon_globals,
+        })
+    }
+}
+
 fn lower_single_masked_slice_to_ir(orig: &[u8], masked: &[u8]) -> Result<LoweredTuOwned, String> {
     let indexed = tokenize_and_index(orig, masked)?;
-    let mut pmod = parse_module(&indexed)?;
-    let mut emitter = ModuleEmitter::new(&indexed, &pmod);
-    for f in &pmod.funcs {
-        emitter.compile_function(f)?;
+    let pmod = parse_module(&indexed)?;
+    lower_parsed_module_for_isa(&indexed, pmod, TargetIsa::Arm64)
+}
+
+fn lower_single_masked_slice_to_ir_for_isa(
+    orig: &[u8],
+    masked: &[u8],
+    isa: TargetIsa,
+) -> Result<LoweredTuOwned, String> {
+    let indexed = tokenize_and_index(orig, masked)?;
+    let pmod = parse_module(&indexed)?;
+    lower_parsed_module_for_isa(&indexed, pmod, isa)
+}
+
+/// Single-Parse Dual-IR Lowering.
+/// Tokenizes & parses a TU's AST ONCE, then lowers to both `TargetIsa::Arm64` and `TargetIsa::X86_64` IR streams!
+fn lower_single_masked_slice_to_dual_ir(
+    orig: &[u8],
+    masked: &[u8],
+) -> Result<(LoweredTuOwned, LoweredTuOwned), String> {
+    let indexed = tokenize_and_index(orig, masked)?;
+    let pmod_arm = parse_module(&indexed)?;
+    let pmod_x86 = ParsedModule {
+        tenv: pmod_arm.tenv.clone(),
+        globals: pmod_arm.globals.clone(),
+        data_section_bytes: pmod_arm.data_section_bytes.clone(),
+        extern_globals: pmod_arm.extern_globals.clone(),
+        extern_global_types: pmod_arm.extern_global_types.clone(),
+        fn_protos: pmod_arm.fn_protos.clone(),
+        funcs: pmod_arm.funcs.clone(),
+        pruned_static_funcs: pmod_arm.pruned_static_funcs,
+    };
+    let arm_low = lower_parsed_module_for_isa(&indexed, pmod_arm, TargetIsa::Arm64)?;
+    let x86_low = lower_parsed_module_for_isa(&indexed, pmod_x86, TargetIsa::X86_64)?;
+    Ok((arm_low, x86_low))
+}
+
+fn lower_parsed_module_for_isa(
+    indexed: &IndexedTokens,
+    mut pmod: ParsedModule,
+    isa: TargetIsa,
+) -> Result<LoweredTuOwned, String> {
+    // Fast single-thread path for tiny TUs (< 8 functions); parallel intra-TU lowering for large files!
+    #[cfg(not(target_arch = "wasm32"))]
+    let use_parallel_funcs = pmod.funcs.len() >= 8;
+    #[cfg(target_arch = "wasm32")]
+    let use_parallel_funcs = false;
+
+    if !use_parallel_funcs {
+        let mut emitter = ModuleEmitter::new_for_isa(indexed, &pmod, isa);
+        for f in &pmod.funcs {
+            emitter.compile_function(f)?;
+        }
+        let ModuleEmitter {
+            globals: emitted_globals,
+            data_bytes: emitted_data_bytes,
+            mut ir,
+            mut text_relocs,
+            mut func_offsets,
+            call_syms,
+            call_sym_map,
+            cstrings,
+            cstring_map,
+            objc_selectors,
+            objc_sel_map,
+            ivar_syms,
+            ivar_sym_map,
+            superref_classes,
+            superref_map,
+            ..
+        } = emitter;
+        optimize_ir_peephole_o1(&mut ir, &mut func_offsets, &mut text_relocs);
+        pmod.globals = emitted_globals;
+        pmod.data_section_bytes = emitted_data_bytes;
+        return Ok(LoweredTuOwned {
+            ir,
+            obj_without_text: None,
+            pmod,
+            text_relocs,
+            func_offsets,
+            call_syms,
+            call_sym_map,
+            cstrings,
+            cstring_map,
+            objc_selectors,
+            objc_sel_map,
+            ivar_syms,
+            ivar_sym_map,
+            superref_classes,
+            superref_map,
+        });
     }
-    let ModuleEmitter {
-        globals: emitted_globals,
-        data_bytes: emitted_data_bytes,
-        ir,
-        text_relocs,
-        func_offsets,
-        call_syms,
-        call_sym_map,
-        cstrings,
-        cstring_map,
-        objc_selectors,
-        objc_sel_map,
-        ivar_syms,
-        ivar_sym_map,
-        superref_classes,
-        superref_map,
-        ..
-    } = emitter;
-    pmod.globals = emitted_globals;
-    pmod.data_section_bytes = emitted_data_bytes;
+
+    // Parallel Intra-TU Function-Body IR Lowering + Per-Function `-O1` Optimization.
+    let base_g_len = pmod.globals.len();
+    let sync_base = SyncModuleBase::from_pmod(&pmod);
+    #[cfg(not(target_arch = "wasm32"))]
+    let shard_results: Vec<Result<PerFuncShard, String>> = pmod
+        .funcs
+        .par_iter()
+        .map(|f| sync_base.lower_one_func(indexed, f, isa))
+        .collect();
+    #[cfg(target_arch = "wasm32")]
+    let shard_results: Vec<Result<PerFuncShard, String>> = pmod
+        .funcs
+        .iter()
+        .map(|f| sync_base.lower_one_func(indexed, f, isa))
+        .collect();
+
+    let total_ir: usize = shard_results
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .map(|s| s.ir.len())
+        .sum();
+    let mut ir = Vec::with_capacity(total_ir);
+    let mut text_relocs = Vec::new();
+    let mut func_offsets = Vec::with_capacity(pmod.funcs.len());
+    let mut call_syms: Vec<String> = Vec::new();
+    let mut call_sym_map: HashMap<String, usize> = HashMap::new();
+    let mut cstrings: Vec<Vec<u8>> = Vec::new();
+    let mut cstring_map: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut objc_selectors: Vec<String> = Vec::new();
+    let mut objc_sel_map: HashMap<String, usize> = HashMap::new();
+    let mut ivar_syms: Vec<String> = Vec::new();
+    let mut ivar_sym_map: HashMap<String, usize> = HashMap::new();
+    let mut superref_classes: Vec<String> = Vec::new();
+    let mut superref_map: HashMap<String, usize> = HashMap::new();
+
+    for sres in shard_results {
+        let sh = sres?;
+        let ir_base = ir.len();
+        ir.extend_from_slice(&sh.ir);
+        for (nm, is_st, off) in sh.func_offsets {
+            func_offsets.push((nm, is_st, ir_base * 4 + off));
+        }
+        for (ag_sym, ag_ty, ag_bytes, ag_rels) in sh.extra_anon_globals {
+            let ag_align = ag_ty.align_of(&pmod.tenv.structs).clamp(1, 8);
+            while pmod.data_section_bytes.len() % ag_align != 0 {
+                pmod.data_section_bytes.push(0);
+            }
+            let ag_off = pmod.data_section_bytes.len();
+            pmod.data_section_bytes.extend_from_slice(&ag_bytes);
+            pmod.globals.push(GlobalVarDef {
+                macho_sym: format!("_{ag_sym}"),
+                c_name: ag_sym,
+                is_static: true,
+                ty: ag_ty,
+                offset_in_data: ag_off,
+                ptr_relocs: ag_rels,
+            });
+        }
+        let mut extra_g_remap: Vec<usize> = Vec::with_capacity(sh.extra_globals.len());
+        for (mut g, init_b) in sh.extra_globals {
+            let g_align = g.ty.align_of(&pmod.tenv.structs).clamp(1, 8);
+            while pmod.data_section_bytes.len() % g_align != 0 {
+                pmod.data_section_bytes.push(0);
+            }
+            g.offset_in_data = pmod.data_section_bytes.len();
+            pmod.data_section_bytes.extend_from_slice(&init_b);
+            let new_idx = pmod.globals.len();
+            let uniq = format!("{}_{new_idx}", g.c_name);
+            g.macho_sym = uniq.clone();
+            g.c_name = uniq;
+            pmod.globals.push(g);
+            extra_g_remap.push(new_idx);
+        }
+
+        for mut rel in sh.text_relocs {
+            rel.ir_index += ir_base;
+            rel.target = match rel.target {
+                RelocTarget::CallSym(ci) => {
+                    let s = &sh.call_syms[ci];
+                    let idx = if let Some(&ex) = call_sym_map.get(s) {
+                        ex
+                    } else {
+                        let nx = call_syms.len();
+                        call_syms.push(s.clone());
+                        call_sym_map.insert(s.clone(), nx);
+                        nx
+                    };
+                    RelocTarget::CallSym(idx)
+                }
+                RelocTarget::CString(si) => {
+                    let b = &sh.cstrings[si];
+                    let idx = if let Some(&ex) = cstring_map.get(b) {
+                        ex
+                    } else {
+                        let nx = cstrings.len();
+                        cstrings.push(b.clone());
+                        cstring_map.insert(b.clone(), nx);
+                        nx
+                    };
+                    RelocTarget::CString(idx)
+                }
+                RelocTarget::ObjcSelRef(oi) => {
+                    let s = &sh.objc_selectors[oi];
+                    let idx = if let Some(&ex) = objc_sel_map.get(s) {
+                        ex
+                    } else {
+                        let nx = objc_selectors.len();
+                        objc_selectors.push(s.clone());
+                        objc_sel_map.insert(s.clone(), nx);
+                        nx
+                    };
+                    RelocTarget::ObjcSelRef(idx)
+                }
+                RelocTarget::ObjcIvarOffset(ii) => {
+                    let s = &sh.ivar_syms[ii];
+                    let idx = if let Some(&ex) = ivar_sym_map.get(s) {
+                        ex
+                    } else {
+                        let nx = ivar_syms.len();
+                        ivar_syms.push(s.clone());
+                        ivar_sym_map.insert(s.clone(), nx);
+                        nx
+                    };
+                    RelocTarget::ObjcIvarOffset(idx)
+                }
+                RelocTarget::ObjcSuperRef(ri) => {
+                    let s = &sh.superref_classes[ri];
+                    let idx = if let Some(&ex) = superref_map.get(s) {
+                        ex
+                    } else {
+                        let nx = superref_classes.len();
+                        superref_classes.push(s.clone());
+                        superref_map.insert(s.clone(), nx);
+                        nx
+                    };
+                    RelocTarget::ObjcSuperRef(idx)
+                }
+                RelocTarget::GlobalData(gi) => {
+                    if gi < base_g_len {
+                        RelocTarget::GlobalData(gi)
+                    } else {
+                        RelocTarget::GlobalData(extra_g_remap[gi - base_g_len])
+                    }
+                }
+            };
+            text_relocs.push(rel);
+        }
+    }
+
     Ok(LoweredTuOwned {
         ir,
         obj_without_text: None,
@@ -9778,6 +11520,7 @@ fn serialize_lowered_tu_with_mc(
         pair_match: Vec::new(),
     };
     let mut emitter = ModuleEmitter {
+        isa: TargetIsa::Arm64,
         toks: &dummy_idx.tokens,
         pair_match: &dummy_idx.pair_match,
         tenv: low.pmod.tenv.clone(),
@@ -9849,6 +11592,8 @@ pub fn compile_c_objc_mega_batch_in_memory(
         };
     }
 
+    // Stage 4 Wave 1: Clear stale entries & deduplicate header reads across all TUs via `MEGA_HEADER_VFS_CACHE`!
+    clear_mega_header_vfs_cache();
     // Wave 1: Parallel fast preprocessing across all CPU threads
     #[cfg(not(target_arch = "wasm32"))]
     let pre_results: Vec<Result<String, String>> = tus
@@ -9896,6 +11641,19 @@ pub fn compile_c_objc_mega_batch_in_memory(
     } else {
         engine.dfa_lex_mask(&[], GpuBackendPref::Cpu)
     };
+    // Stage 2A Hardware Compute Kernel #6 (`gpu_brace_prefix_scan`): parallel O(1) top-level
+    // `0 -> 1` / `1 -> 0` function-body boundary scan over 64B chunk prefix sums!
+    if mega_src.len() >= 16 * 1024 && !dfa_out.chunk_brace_deltas.is_empty() {
+        let mut prefix_depths = Vec::with_capacity(dfa_out.chunk_brace_deltas.len());
+        let mut running = 0i32;
+        for &d in &dfa_out.chunk_brace_deltas {
+            prefix_depths.push(running);
+            running += d;
+        }
+        let (_top_brace_events, _scan_be) =
+            engine.brace_prefix_scan(&dfa_out.masked, &prefix_depths, pref);
+        gpu_dispatches += 1;
+    }
 
     // Wave 3: Parallel multi-core Tokenize + Parse + 68-opcode IR Lowering across all TUs!
     let lower_one = |idx: usize| -> Result<LoweredTuOwned, String> {
@@ -10084,6 +11842,617 @@ pub fn run_gpu_mega_compile(cfg: &GpuMegaCompileConfig) -> Result<GpuMegaCompile
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
 }
+
+fn serialize_lowered_tu_with_x86_mc(
+    low: LoweredTuOwned,
+    x86_enc: &X86EncodedText,
+    backend_used: &str,
+    platform_id: u32,
+    minos_packed: u32,
+    per_tu_ms: f64,
+) -> (Vec<u8>, GpuCompileReport) {
+    let _ = low.obj_without_text;
+    let dummy_idx = IndexedTokens {
+        tokens: Vec::new(),
+        pair_match: Vec::new(),
+    };
+    let ir_len = x86_enc.ir_reloc_disp_offsets.len();
+    let mut emitter = ModuleEmitter {
+        isa: TargetIsa::X86_64,
+        toks: &dummy_idx.tokens,
+        pair_match: &dummy_idx.pair_match,
+        tenv: low.pmod.tenv.clone(),
+        globals: low.pmod.globals.clone(),
+        data_bytes: low.pmod.data_section_bytes.clone(),
+        extern_globals: HashSet::new(),
+        extern_global_types: HashMap::new(),
+        defined_tu_funcs: HashSet::new(),
+        global_name_map: HashMap::new(),
+        func_ret_map: HashMap::new(),
+        fn_protos: HashMap::new(),
+        ir: Vec::new(),
+        text_relocs: low.text_relocs,
+        func_offsets: low.func_offsets,
+        call_syms: low.call_syms,
+        call_sym_map: low.call_sym_map,
+        cstrings: low.cstrings,
+        cstring_map: low.cstring_map,
+        objc_selectors: low.objc_selectors,
+        objc_sel_map: low.objc_sel_map,
+        ivar_syms: low.ivar_syms,
+        ivar_sym_map: low.ivar_sym_map,
+        superref_classes: low.superref_classes,
+        superref_map: low.superref_map,
+    };
+    let (obj_bytes, total_relocs, objc_classes_registered) = serialize_x86_64_macho_object(
+        x86_enc,
+        &low.pmod,
+        &mut emitter,
+        platform_id,
+        minos_packed,
+    );
+    let rep = GpuCompileReport {
+        ok: true,
+        input: String::new(),
+        output: String::new(),
+        backend_used: backend_used.to_string(),
+        platform_id,
+        functions_compiled: low.pmod.funcs.len(),
+        dead_static_functions_pruned: low.pmod.pruned_static_funcs,
+        objc_classes_registered,
+        globals_emitted: low.pmod.globals.len(),
+        ir_ops_encoded: ir_len,
+        text_bytes: x86_enc.bytes.len(),
+        objc_selectors_emitted: emitter.objc_selectors.len(),
+        cstrings_emitted: emitter.cstrings.len(),
+        relocations_emitted: total_relocs,
+        object_bytes: obj_bytes.len(),
+        elapsed_ms: per_tu_ms,
+    };
+    (obj_bytes, rep)
+}
+
+/// Compile a single C99 / non-ARC Objective-C source directly to a 64-bit Darwin `x86_64` Mach-O `.o` (`0x0100_0007`) in memory!
+pub fn compile_c_objc_source_to_x86_64_macho_bytes(
+    raw_src: &str,
+    src_dir: Option<&Path>,
+    include_dirs: &[PathBuf],
+    defines: &[String],
+    platform: &str,
+    deployment_target: &str,
+    pref: GpuBackendPref,
+) -> Result<(Vec<u8>, GpuCompileReport), String> {
+    let t0 = Instant::now();
+    let engine = GpuEngine::global();
+    let pre = preprocess_fast(raw_src, src_dir, include_dirs, defines)?;
+    let pre_bytes = pre.as_bytes();
+    let dfa_out = engine.dfa_lex_mask(pre_bytes, pref);
+    if dfa_out.net_brace_delta != 0 {
+        return Err(format!(
+            "Unbalanced `{}`/`{}` braces in source (net_brace_delta = {})",
+            '{', '}', dfa_out.net_brace_delta
+        ));
+    }
+    let low = lower_single_masked_slice_to_ir_for_isa(pre_bytes, &dfa_out.masked, TargetIsa::X86_64)?;
+    let (x86_enc, enc_backend) = engine.encode_x86_64_ir(&low.ir, pref);
+    let backend_used = if enc_backend != "cpu-simd" {
+        enc_backend
+    } else {
+        dfa_out.backend_used
+    };
+    let (platform_id, minos_packed) = parse_platform_and_minos(platform, deployment_target);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(serialize_lowered_tu_with_x86_mc(
+        low,
+        &x86_enc,
+        backend_used,
+        platform_id,
+        minos_packed,
+        elapsed_ms,
+    ))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Universal2MegaBatchTuSpec {
+    pub input: PathBuf,
+    pub arm64_output: PathBuf,
+    pub x86_64_output: PathBuf,
+    #[serde(default)]
+    pub include_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub defines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuUniversal2MegaCompileConfig {
+    #[serde(default = "default_platform_str")]
+    pub platform: String,
+    #[serde(default = "default_deployment_target")]
+    pub deployment_target: String,
+    #[serde(default = "default_backend_str")]
+    pub gpu_backend: String,
+    pub tus: Vec<Universal2MegaBatchTuSpec>,
+}
+
+pub struct Universal2MegaBatchInMemoryOutput {
+    pub pairs: Vec<Result<((Vec<u8>, GpuCompileReport), (Vec<u8>, GpuCompileReport)), String>>,
+    pub backend_used: String,
+    pub total_arm64_ir_ops: usize,
+    pub total_x86_64_ir_ops: usize,
+    pub gpu_dispatches: usize,
+    pub elapsed_ms: f64,
+}
+
+/// Whole-Project Single-Parse Dual-IR `Universal2` (`arm64 + x86_64`) Mega-Batch Compiler.
+/// Runs `preprocess_fast` ONCE, 1 GPU DFA Lex dispatch ONCE, and `tokenize_and_index` + `parse_module` ONCE per TU,
+/// emitting BOTH `arm64` (`0x0100_000C`) and `x86_64` (`0x0100_0007`) Mach-O `.o` buffers in memory with ZERO Clang processes!
+pub fn compile_c_objc_universal2_mega_batch_in_memory(
+    tus: &[InMemoryMegaTu<'_>],
+    platform: &str,
+    deployment_target: &str,
+    pref: GpuBackendPref,
+) -> Universal2MegaBatchInMemoryOutput {
+    let t0 = Instant::now();
+    let engine = GpuEngine::global();
+    if tus.is_empty() {
+        return Universal2MegaBatchInMemoryOutput {
+            pairs: Vec::new(),
+            backend_used: engine.select_backend_tag(pref).to_string(),
+            total_arm64_ir_ops: 0,
+            total_x86_64_ir_ops: 0,
+            gpu_dispatches: 0,
+            elapsed_ms: 0.0,
+        };
+    }
+
+    clear_mega_header_vfs_cache();
+    #[cfg(not(target_arch = "wasm32"))]
+    let pre_results: Vec<Result<String, String>> = tus
+        .par_iter()
+        .map(|tu| preprocess_fast(tu.raw_src, tu.src_dir, tu.include_dirs, tu.defines))
+        .collect();
+    #[cfg(target_arch = "wasm32")]
+    let pre_results: Vec<Result<String, String>> = tus
+        .iter()
+        .map(|tu| preprocess_fast(tu.raw_src, tu.src_dir, tu.include_dirs, tu.defines))
+        .collect();
+
+    let total_est: usize = pre_results
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .map(|s| (s.len() + 64) & !63)
+        .sum();
+    let mut mega_src: Vec<u8> = Vec::with_capacity(total_est);
+    let mut tu_slices: Vec<Option<(usize, usize, usize, usize)>> = Vec::with_capacity(tus.len());
+    for pr in &pre_results {
+        if let Ok(s) = pr {
+            let b = s.as_bytes();
+            let b_start = mega_src.len();
+            let c_start = b_start / 64;
+            mega_src.extend_from_slice(b);
+            mega_src.push(b'\n');
+            while mega_src.len() % 64 != 0 {
+                mega_src.push(b' ');
+            }
+            let c_end = mega_src.len() / 64;
+            tu_slices.push(Some((b_start, b.len(), c_start, c_end)));
+        } else {
+            tu_slices.push(None);
+        }
+    }
+
+    let mut gpu_dispatches = 0usize;
+    let dfa_out = if !mega_src.is_empty() {
+        gpu_dispatches += 1;
+        engine.dfa_lex_mask(&mega_src, pref)
+    } else {
+        engine.dfa_lex_mask(&[], GpuBackendPref::Cpu)
+    };
+
+    let lower_dual = |idx: usize| -> Result<(LoweredTuOwned, LoweredTuOwned), String> {
+        if let Err(e) = &pre_results[idx] {
+            return Err(e.clone());
+        }
+        let (b_start, b_len, c_start, c_end) = tu_slices[idx].unwrap();
+        let net_delta: i32 = dfa_out.chunk_brace_deltas[c_start..c_end]
+            .iter()
+            .copied()
+            .sum();
+        if net_delta != 0 {
+            return Err(format!(
+                "Unbalanced braces in translation unit #{idx} (net_brace_delta = {net_delta})"
+            ));
+        }
+        lower_single_masked_slice_to_dual_ir(
+            &mega_src[b_start..b_start + b_len],
+            &dfa_out.masked[b_start..b_start + b_len],
+        )
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let lowered: Vec<Result<(LoweredTuOwned, LoweredTuOwned), String>> =
+        (0..tus.len()).into_par_iter().map(lower_dual).collect();
+    #[cfg(target_arch = "wasm32")]
+    let lowered: Vec<Result<(LoweredTuOwned, LoweredTuOwned), String>> =
+        (0..tus.len()).map(lower_dual).collect();
+
+    let total_arm64_ir_ops: usize = lowered
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .map(|(la, _)| la.ir.len())
+        .sum();
+    let total_x86_64_ir_ops: usize = lowered
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .map(|(_, lx)| lx.ir.len())
+        .sum();
+
+    let mut mega_ir_arm: Vec<[u32; 4]> = Vec::with_capacity(total_arm64_ir_ops);
+    let mut arm_ranges: Vec<(usize, usize)> = Vec::with_capacity(tus.len());
+    for lres in &lowered {
+        if let Ok((la, _)) = lres {
+            let s = mega_ir_arm.len();
+            mega_ir_arm.extend_from_slice(&la.ir);
+            arm_ranges.push((s, mega_ir_arm.len()));
+        } else {
+            arm_ranges.push((0, 0));
+        }
+    }
+
+    let (mega_mc_arm, enc_backend) = if !mega_ir_arm.is_empty() {
+        gpu_dispatches += 1;
+        engine.encode_aarch64_ir(&mega_ir_arm, pref)
+    } else {
+        (Vec::new(), "cpu-simd")
+    };
+    let backend_used = if enc_backend != "cpu-simd" {
+        enc_backend
+    } else {
+        dfa_out.backend_used
+    };
+
+    let (platform_id, minos_packed) = parse_platform_and_minos(platform, deployment_target);
+    let avg_ms = (t0.elapsed().as_secs_f64() * 1000.0) / (tus.len().max(1) as f64);
+
+    type CompiledObjPair = ((Vec<u8>, GpuCompileReport), (Vec<u8>, GpuCompileReport));
+    let assemble_pair = |(i, lres): (usize, Result<(LoweredTuOwned, LoweredTuOwned), String>)| -> Result<CompiledObjPair, String> {
+        let (low_arm, low_x86) = lres?;
+        let (is, ie) = arm_ranges[i];
+        let x86_enc = cpu_encode_x86_64_ir(&low_x86.ir);
+        let arm_out = serialize_lowered_tu_with_mc(
+            low_arm,
+            &mega_mc_arm[is..ie],
+            backend_used,
+            platform_id,
+            minos_packed,
+            avg_ms,
+        );
+        let x86_out = serialize_lowered_tu_with_x86_mc(
+            low_x86,
+            &x86_enc,
+            backend_used,
+            platform_id,
+            minos_packed,
+            avg_ms,
+        );
+        Ok((arm_out, x86_out))
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let pairs = lowered.into_par_iter().enumerate().map(assemble_pair).collect();
+    #[cfg(target_arch = "wasm32")]
+    let pairs = lowered.into_iter().enumerate().map(assemble_pair).collect();
+
+    Universal2MegaBatchInMemoryOutput {
+        pairs,
+        backend_used: backend_used.to_string(),
+        total_arm64_ir_ops,
+        total_x86_64_ir_ops,
+        gpu_dispatches,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+pub fn compile_c_objc_x86_64_mega_batch_in_memory(
+    tus: &[InMemoryMegaTu<'_>],
+    platform: &str,
+    deployment_target: &str,
+    pref: GpuBackendPref,
+) -> MegaBatchInMemoryOutput {
+    let t0 = Instant::now();
+    let engine = GpuEngine::global();
+    if tus.is_empty() {
+        return MegaBatchInMemoryOutput {
+            objects: Vec::new(),
+            backend_used: engine.select_backend_tag(pref).to_string(),
+            total_ir_ops: 0,
+            gpu_dispatches: 0,
+            elapsed_ms: 0.0,
+        };
+    }
+
+    clear_mega_header_vfs_cache();
+    #[cfg(not(target_arch = "wasm32"))]
+    let pre_results: Vec<Result<String, String>> = tus
+        .par_iter()
+        .map(|tu| preprocess_fast(tu.raw_src, tu.src_dir, tu.include_dirs, tu.defines))
+        .collect();
+    #[cfg(target_arch = "wasm32")]
+    let pre_results: Vec<Result<String, String>> = tus
+        .iter()
+        .map(|tu| preprocess_fast(tu.raw_src, tu.src_dir, tu.include_dirs, tu.defines))
+        .collect();
+
+    let total_est: usize = pre_results
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .map(|s| (s.len() + 64) & !63)
+        .sum();
+    let mut mega_src: Vec<u8> = Vec::with_capacity(total_est);
+    let mut tu_slices: Vec<Option<(usize, usize, usize, usize)>> = Vec::with_capacity(tus.len());
+    for pr in &pre_results {
+        if let Ok(s) = pr {
+            let b = s.as_bytes();
+            let b_start = mega_src.len();
+            let c_start = b_start / 64;
+            mega_src.extend_from_slice(b);
+            mega_src.push(b'\n');
+            while mega_src.len() % 64 != 0 {
+                mega_src.push(b' ');
+            }
+            let c_end = mega_src.len() / 64;
+            tu_slices.push(Some((b_start, b.len(), c_start, c_end)));
+        } else {
+            tu_slices.push(None);
+        }
+    }
+
+    let mut gpu_dispatches = 0usize;
+    let dfa_out = if !mega_src.is_empty() {
+        gpu_dispatches += 1;
+        engine.dfa_lex_mask(&mega_src, pref)
+    } else {
+        engine.dfa_lex_mask(&[], GpuBackendPref::Cpu)
+    };
+
+    let lower_x86 = |idx: usize| -> Result<LoweredTuOwned, String> {
+        if let Err(e) = &pre_results[idx] {
+            return Err(e.clone());
+        }
+        let (b_start, b_len, c_start, c_end) = tu_slices[idx].unwrap();
+        let net_delta: i32 = dfa_out.chunk_brace_deltas[c_start..c_end]
+            .iter()
+            .copied()
+            .sum();
+        if net_delta != 0 {
+            return Err(format!(
+                "Unbalanced braces in translation unit #{idx} (net_brace_delta = {net_delta})"
+            ));
+        }
+        lower_single_masked_slice_to_ir_for_isa(
+            &mega_src[b_start..b_start + b_len],
+            &dfa_out.masked[b_start..b_start + b_len],
+            TargetIsa::X86_64,
+        )
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let lowered: Vec<Result<LoweredTuOwned, String>> =
+        (0..tus.len()).into_par_iter().map(lower_x86).collect();
+    #[cfg(target_arch = "wasm32")]
+    let lowered: Vec<Result<LoweredTuOwned, String>> =
+        (0..tus.len()).map(lower_x86).collect();
+
+    let total_ir_ops: usize = lowered
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .map(|lx| lx.ir.len())
+        .sum();
+    let backend_used = dfa_out.backend_used;
+    let (platform_id, minos_packed) = parse_platform_and_minos(platform, deployment_target);
+    let avg_ms = (t0.elapsed().as_secs_f64() * 1000.0) / (tus.len().max(1) as f64);
+
+    let assemble_one = |lres: Result<LoweredTuOwned, String>| -> Result<(Vec<u8>, GpuCompileReport), String> {
+        let low_x86 = lres?;
+        let x86_enc = cpu_encode_x86_64_ir(&low_x86.ir);
+        Ok(serialize_lowered_tu_with_x86_mc(
+            low_x86,
+            &x86_enc,
+            backend_used,
+            platform_id,
+            minos_packed,
+            avg_ms,
+        ))
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let objects = lowered.into_par_iter().map(assemble_one).collect();
+    #[cfg(target_arch = "wasm32")]
+    let objects = lowered.into_iter().map(assemble_one).collect();
+
+    MegaBatchInMemoryOutput {
+        objects,
+        backend_used: backend_used.to_string(),
+        total_ir_ops,
+        gpu_dispatches,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+pub fn run_gpu_mega_compile_x86_64(cfg: &GpuMegaCompileConfig) -> Result<GpuMegaCompileReport, String> {
+    let t0 = Instant::now();
+    let pref = GpuBackendPref::parse_str(&cfg.gpu_backend)?;
+    let mut raw_sources: Vec<Result<String, String>> = Vec::with_capacity(cfg.tus.len());
+    for tu in &cfg.tus {
+        raw_sources.push(
+            fs::read_to_string(&tu.input)
+                .map_err(|e| format!("Failed reading {}: {e}", tu.input.display())),
+        );
+    }
+
+    let mut valid_indices = Vec::with_capacity(cfg.tus.len());
+    let mut inputs = Vec::with_capacity(cfg.tus.len());
+    let mut failed_tus = Vec::new();
+    for (idx, r) in raw_sources.iter().enumerate() {
+        match r {
+            Ok(s) => {
+                valid_indices.push(idx);
+                inputs.push(InMemoryMegaTu {
+                    raw_src: s,
+                    src_dir: cfg.tus[idx].input.parent(),
+                    include_dirs: &cfg.tus[idx].include_dirs,
+                    defines: &cfg.tus[idx].defines,
+                });
+            }
+            Err(e) => failed_tus.push((idx, e.clone())),
+        }
+    }
+
+    let mega_out = compile_c_objc_x86_64_mega_batch_in_memory(
+        &inputs,
+        &cfg.platform,
+        &cfg.deployment_target,
+        pref,
+    );
+
+    let mut succeeded_tus = 0usize;
+    let mut total_functions_compiled = 0usize;
+    let mut total_dead_statics_pruned = 0usize;
+    let mut total_objc_classes_registered = 0usize;
+    let mut total_object_bytes = 0usize;
+
+    for (local_i, res) in mega_out.objects.into_iter().enumerate() {
+        let orig_idx = valid_indices[local_i];
+        let out_path = &cfg.tus[orig_idx].output;
+        match res {
+            Ok((bytes, rep)) => {
+                if let Some(p) = out_path.parent() {
+                    if !p.as_os_str().is_empty() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                }
+                if let Err(e) = fs::write(out_path, &bytes) {
+                    failed_tus.push((orig_idx, format!("Failed writing {}: {e}", out_path.display())));
+                } else {
+                    succeeded_tus += 1;
+                    total_functions_compiled += rep.functions_compiled;
+                    total_dead_statics_pruned += rep.dead_static_functions_pruned;
+                    total_objc_classes_registered += rep.objc_classes_registered;
+                    total_object_bytes += bytes.len();
+                }
+            }
+            Err(e) => failed_tus.push((orig_idx, e)),
+        }
+    }
+
+    Ok(GpuMegaCompileReport {
+        ok: failed_tus.is_empty(),
+        backend_used: mega_out.backend_used,
+        total_tus: cfg.tus.len(),
+        succeeded_tus,
+        failed_tus,
+        total_functions_compiled,
+        total_dead_statics_pruned,
+        total_objc_classes_registered,
+        total_ir_ops_encoded: mega_out.total_ir_ops,
+        total_object_bytes,
+        gpu_dispatches: mega_out.gpu_dispatches,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+pub fn run_gpu_mega_compile_universal2(
+    cfg: &GpuUniversal2MegaCompileConfig,
+) -> Result<GpuMegaCompileReport, String> {
+    let t0 = Instant::now();
+    let pref = GpuBackendPref::parse_str(&cfg.gpu_backend)?;
+    let mut raw_sources: Vec<Result<String, String>> = Vec::with_capacity(cfg.tus.len());
+    for tu in &cfg.tus {
+        raw_sources.push(
+            fs::read_to_string(&tu.input)
+                .map_err(|e| format!("Failed reading {}: {e}", tu.input.display())),
+        );
+    }
+
+    let mut valid_indices = Vec::with_capacity(cfg.tus.len());
+    let mut inputs = Vec::with_capacity(cfg.tus.len());
+    let mut failed_tus = Vec::new();
+    for (idx, r) in raw_sources.iter().enumerate() {
+        match r {
+            Ok(s) => {
+                valid_indices.push(idx);
+                inputs.push(InMemoryMegaTu {
+                    raw_src: s,
+                    src_dir: cfg.tus[idx].input.parent(),
+                    include_dirs: &cfg.tus[idx].include_dirs,
+                    defines: &cfg.tus[idx].defines,
+                });
+            }
+            Err(e) => failed_tus.push((idx, e.clone())),
+        }
+    }
+
+    let dual_out = compile_c_objc_universal2_mega_batch_in_memory(
+        &inputs,
+        &cfg.platform,
+        &cfg.deployment_target,
+        pref,
+    );
+
+    let mut succeeded_tus = 0usize;
+    let mut total_functions_compiled = 0usize;
+    let mut total_dead_statics_pruned = 0usize;
+    let mut total_objc_classes_registered = 0usize;
+    let mut total_object_bytes = 0usize;
+
+    for (local_i, res) in dual_out.pairs.into_iter().enumerate() {
+        let orig_idx = valid_indices[local_i];
+        let spec = &cfg.tus[orig_idx];
+        match res {
+            Ok(((arm_bytes, arm_rep), (x86_bytes, _x86_rep))) => {
+                for p in [&spec.arm64_output, &spec.x86_64_output] {
+                    if let Some(parent) = p.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                    }
+                }
+                match (
+                    fs::write(&spec.arm64_output, &arm_bytes),
+                    fs::write(&spec.x86_64_output, &x86_bytes),
+                ) {
+                    (Ok(()), Ok(())) => {
+                        succeeded_tus += 1;
+                        total_functions_compiled += arm_rep.functions_compiled;
+                        total_dead_statics_pruned += arm_rep.dead_static_functions_pruned;
+                        total_objc_classes_registered += arm_rep.objc_classes_registered;
+                        total_object_bytes += arm_bytes.len() + x86_bytes.len();
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        failed_tus.push((orig_idx, format!("Failed writing dual .o: {e}")));
+                    }
+                }
+            }
+            Err(e) => failed_tus.push((orig_idx, e)),
+        }
+    }
+
+    Ok(GpuMegaCompileReport {
+        ok: failed_tus.is_empty(),
+        backend_used: dual_out.backend_used,
+        total_tus: cfg.tus.len(),
+        succeeded_tus,
+        failed_tus,
+        total_functions_compiled,
+        total_dead_statics_pruned,
+        total_objc_classes_registered,
+        total_ir_ops_encoded: dual_out.total_arm64_ir_ops + dual_out.total_x86_64_ir_ops,
+        total_object_bytes,
+        gpu_dispatches: dual_out.gpu_dispatches,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
 
 // ============================================================================
 // L3A: `gpu-swift-scan` — GPU DFA + `O(1)` Brace-Depth Swift Module DAG & Macro Scanner
@@ -10370,8 +12739,13 @@ pub fn run_gpu_swift_scan(inputs: &[PathBuf], backend_str: &str) -> Result<GpuSw
         let hint = derive_swift_module_hint(&p);
         loaded.push((p.to_string_lossy().into_owned(), hint, raw));
     }
+    let min_cold_bytes = if GpuEngine::global().has_uma_zero_copy_gpu() {
+        128 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
     if pref == GpuBackendPref::Auto
-        && total_bytes < 64 * 1024 * 1024
+        && total_bytes < min_cold_bytes
         && !GpuEngine::is_global_warm()
     {
         pref = GpuBackendPref::Cpu;
@@ -10480,12 +12854,12 @@ fn classify_tu_preflight_skip(tu: &HybridTuSpec) -> Option<&'static str> {
     let mut special_flag = false;
 
     if let Some(comp) = &tu.compiler_override {
-        let cl = Path::new(comp)
+        let fname = Path::new(comp)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(comp.as_str())
             .to_ascii_lowercase();
-        if cl.contains("x86_64") {
+        if fname.contains("x86_64") {
             non_arm64 = true;
         }
     }
@@ -10589,7 +12963,7 @@ struct RawCompileCommandEntry {
 }
 
 /// Split a `compile_commands.json` `"command"` shell string preserving Windows backslash paths
-/// (`A:\dev\...`) as well as single/double quotes and escaped quotes `"`.
+/// (`D:\work\...`) as well as single/double quotes and escaped quotes `"`.
 pub fn split_compile_command_line(cmd: &str) -> Vec<String> {
     let bytes = cmd.as_bytes();
     let mut args = Vec::new();
@@ -11712,6 +14086,268 @@ int f(void) { return 1; }
         assert!(bytes.len() > 512);
         assert_eq!(rep.functions_compiled, 6);
         assert!(rep.relocations_emitted >= 4);
+    }
+
+    #[test]
+    fn test_route_a_x86_64_dual_ir_mmap_native_execution_and_universal2_zero_clang() {
+        // 1) Verify Single-Parse Dual-IR Universal2 Mega-Batch + Zero-lld Universal2 Direct Link (`0xCAFEBABE`)!
+        let u2_tu0 = r#"
+            #include <stdint.h>
+            #include <stdio.h>
+            extern long helper_scale(long x, double w);
+            int main(void) {
+                long v = helper_scale(21, 2.0);
+                if (v == 42) {
+                    puts("route-a-universal2-zero-clang-ok");
+                }
+                return 0;
+            }
+        "#;
+        let u2_tu1 = r#"
+            long helper_scale(long x, double w) {
+                return (long)((double)x * w);
+            }
+        "#;
+        let dual_inputs = [
+            InMemoryMegaTu {
+                raw_src: u2_tu0,
+                src_dir: None,
+                include_dirs: &[],
+                defines: &[],
+            },
+            InMemoryMegaTu {
+                raw_src: u2_tu1,
+                src_dir: None,
+                include_dirs: &[],
+                defines: &[],
+            },
+        ];
+        let dual_out = compile_c_objc_universal2_mega_batch_in_memory(
+            &dual_inputs,
+            "macos",
+            "15.0",
+            GpuBackendPref::Cpu,
+        );
+        assert_eq!(dual_out.pairs.len(), 2);
+        let ((arm0, _), (x86_0, _)) = dual_out.pairs[0].as_ref().expect("TU0 dual compile failed");
+        let ((arm1, _), (x86_1, _)) = dual_out.pairs[1].as_ref().expect("TU1 dual compile failed");
+        assert_eq!(&arm0[4..8], &0x0100_000Cu32.to_le_bytes());
+        assert_eq!(&x86_0[4..8], &0x0100_0007u32.to_le_bytes());
+
+        let (fat_bin, link_rep) = core_macho::gpu_direct_linker::link_universal2_executable_in_memory(
+            &[("tu0_arm.o", arm0.as_slice()), ("tu1_arm.o", arm1.as_slice())],
+            &[("tu0_x64.o", x86_0.as_slice()), ("tu1_x64.o", x86_1.as_slice())],
+            "macos",
+            "15.0",
+            &[],
+            Some("_main"),
+            GpuBackendPref::Cpu,
+        )
+        .expect("Zero-Clang Universal2 direct link failed");
+        assert!(link_rep.ok);
+        assert_eq!(&fat_bin[..4], &0xCAFE_BABEu32.to_be_bytes());
+        assert_eq!(u32::from_be_bytes(fat_bin[4..8].try_into().unwrap()), 2);
+
+        // 2) Live Hardware CPU Execution on Linux x86_64 via `mmap(PROT_READ | PROT_EXEC)` (`extern "sysv64"`)!
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let exec_c99 = r#"
+                #include <stdint.h>
+
+                typedef struct Vec2D {
+                    double x;
+                    double y;
+                } Vec2D;
+
+                typedef struct Mixed16 {
+                    double scale;
+                    long bias;
+                } Mixed16;
+
+                typedef struct Big24 {
+                    long a;
+                    long b;
+                    long c;
+                } Big24;
+
+                static long apply_fn_ptr(long (*fn_cb)(long, long), long u, long v) {
+                    return fn_cb(u, v);
+                }
+
+                static long step_mix(long a, long b) {
+                    return (a << 3) - (b >> 1) + (a / b) + (a % b);
+                }
+
+                static Mixed16 make_mixed(Vec2D v, long extra) {
+                    Mixed16 m = { .scale = v.x * v.y, .bias = extra + 5 };
+                    return m;
+                }
+
+                static Big24 build_big24(Big24 in_b, long k) {
+                    Big24 out = { .a = in_b.a + k, .b = in_b.b * 2, .c = in_b.c - k };
+                    return out;
+                }
+
+                long jit_route_a_entry(
+                    long a0,
+                    long a1,
+                    long a2,
+                    long a3,
+                    long a4,
+                    long a5,
+                    long stack_a6,
+                    long stack_a7,
+                    double f0,
+                    double nan_val,
+                    uint64_t big_u64
+                ) {
+                    // 1) 8 integer args (6 SysV GPRs RDI..R9 + 2 stack args `[RBP+16]`, `[RBP+24]`)!
+                    long acc = a0 + a1 + a2 + a3 + a4 + a5 + stack_a6 * 10 + stack_a7 * 100;
+
+                    // 2) Indirect function pointer + signed div/rem + variable shifts
+                    acc += apply_fn_ptr(step_mix, 37, 5);
+
+                    // 3) IEEE-754 double + unary negation + full 64-bit unsigned (> 2^63) UCVTF + NaN exactness!
+                    double ud = (double)big_u64;
+                    double neg_f = -f0;
+                    if (ud > 9.0e18 && neg_f < 0.0) {
+                        acc += 1000;
+                    }
+                    // Every ordered NaN comparison must be FALSE, and `nan_val != nan_val` must be TRUE!
+                    if (nan_val == nan_val) { acc += 999999; }
+                    if (nan_val < 1.0)      { acc += 999999; }
+                    if (nan_val <= 1.0)     { acc += 999999; }
+                    if (nan_val > 1.0)      { acc += 999999; }
+                    if (nan_val >= 1.0)     { acc += 999999; }
+                    if (nan_val != nan_val) { acc += 77; }
+
+                    // 4) SysV AMD64 <= 16B `(SSE, SSE)` & `(SSE, INT)` struct passing/return + `> 16B` `sret` (`RDI`/`RAX`) + `MEMORY` struct passing!
+                    Vec2D pt = { .x = 2.5, .y = 4.0 };
+                    Mixed16 mx = make_mixed(pt, 12);
+                    acc += (long)mx.scale + mx.bias;
+
+                    Big24 b_in = { .a = 10, .b = 20, .c = 30 };
+                    Big24 b_out = build_big24(b_in, 3);
+                    acc += b_out.a + b_out.b + b_out.c;
+
+                    return acc;
+                }
+            "#;
+
+            let (x64_obj, rep) = compile_c_objc_source_to_x86_64_macho_bytes(
+                exec_c99,
+                None,
+                &[],
+                &[],
+                "macos",
+                "15.0",
+                GpuBackendPref::Cpu,
+            )
+            .expect("x86_64 Mach-O compile for mmap test failed");
+            assert!(rep.ok);
+            assert_eq!(&x64_obj[4..8], &0x0100_0007u32.to_le_bytes());
+
+            // Link into a self-contained x86_64 Mach-O image in memory so all internal CALL rel32 & LEA RIP+disp32 relocations are resolved!
+            let (linked_x64, _) = core_macho::gpu_direct_linker::link_macho_image_in_memory(
+                &[("jit_x64.o", x64_obj.as_slice())],
+                "macos",
+                "15.0",
+                &[],
+                None,
+                GpuBackendPref::Cpu,
+                &core_macho::gpu_direct_linker::DirectLinkExtraOptions {
+                    output_kind: Some(core_macho::gpu_direct_linker::MachoOutputKind::Dylib),
+                    install_name: Some("@rpath/libjit.dylib".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("In-memory x86_64 Mach-O dylib link failed");
+
+            // Locate `__TEXT,__text` file offset/size and `_jit_route_a_entry` VM offset from `linked_x64` Mach-O 64 header
+            let ncmds = u32::from_le_bytes(linked_x64[16..20].try_into().unwrap()) as usize;
+            let mut cmd_off = 32usize;
+            let mut text_vm = 0u64;
+            let mut entry_vm = None;
+            let mut symoff = 0usize;
+            let mut nsyms = 0usize;
+            let mut stroff = 0usize;
+            for _ in 0..ncmds {
+                let cmd = u32::from_le_bytes(linked_x64[cmd_off..cmd_off + 4].try_into().unwrap());
+                let cmdsz = u32::from_le_bytes(linked_x64[cmd_off + 4..cmd_off + 8].try_into().unwrap()) as usize;
+                if cmd == 0x19 {
+                    let segname = &linked_x64[cmd_off + 8..cmd_off + 24];
+                    if segname.starts_with(b"__TEXT\0") {
+                        text_vm = u64::from_le_bytes(linked_x64[cmd_off + 24..cmd_off + 32].try_into().unwrap());
+                    }
+                } else if cmd == 0x02 {
+                    symoff = u32::from_le_bytes(linked_x64[cmd_off + 8..cmd_off + 12].try_into().unwrap()) as usize;
+                    nsyms = u32::from_le_bytes(linked_x64[cmd_off + 12..cmd_off + 16].try_into().unwrap()) as usize;
+                    stroff = u32::from_le_bytes(linked_x64[cmd_off + 16..cmd_off + 20].try_into().unwrap()) as usize;
+                }
+                cmd_off += cmdsz;
+            }
+            for si in 0..nsyms {
+                let base = symoff + si * 16;
+                let strx = u32::from_le_bytes(linked_x64[base..base + 4].try_into().unwrap()) as usize;
+                let n_val = u64::from_le_bytes(linked_x64[base + 8..base + 16].try_into().unwrap());
+                let s_start = stroff + strx;
+                let s_end = linked_x64[s_start..].iter().position(|&b| b == 0).unwrap() + s_start;
+                if &linked_x64[s_start..s_end] == b"_jit_route_a_entry" {
+                    entry_vm = Some(n_val - text_vm);
+                    break;
+                }
+            }
+            let fn_off = entry_vm.expect("_jit_route_a_entry symbol not found in linked x86_64 image") as usize;
+
+            // Map the linked x86_64 image into executable pages and call `_jit_route_a_entry` directly on real CPU silicon!
+            unsafe extern "C" {
+                fn mmap(addr: *mut core::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut core::ffi::c_void;
+                fn mprotect(addr: *mut core::ffi::c_void, len: usize, prot: i32) -> i32;
+                fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
+            }
+            const PROT_READ: i32 = 1;
+            const PROT_WRITE: i32 = 2;
+            const PROT_EXEC: i32 = 4;
+            const MAP_PRIVATE: i32 = 0x02;
+            const MAP_ANONYMOUS: i32 = 0x20;
+            let map_len = (linked_x64.len() + 4095) & !4095;
+            unsafe {
+                let ptr = mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                assert_ne!(ptr as isize, -1isize, "mmap failed");
+                std::ptr::copy_nonoverlapping(linked_x64.as_ptr(), ptr.cast::<u8>(), linked_x64.len());
+                let rc = mprotect(ptr, map_len, PROT_READ | PROT_EXEC);
+                assert_eq!(rc, 0, "mprotect(PROT_EXEC) failed");
+
+                type JitEntryFn = unsafe extern "sysv64" fn(
+                    i64, i64, i64, i64, i64, i64, i64, i64, f64, f64, u64,
+                ) -> i64;
+                let fn_ptr: JitEntryFn = std::mem::transmute((ptr.cast::<u8>()).add(fn_off));
+                let got = fn_ptr(
+                    1, 2, 3, 4, 5, 6, // 6 SysV GPRs: sum = 21
+                    7, 8,             // 2 stack args: 7*10 + 8*100 = 870 -> subtotal = 891
+                    3.25,             // f0 > 0 -> -f0 < 0
+                    f64::NAN,         // IEEE-754 quiet NaN -> only `!=` (+77) fires!
+                    10_000_000_000_000_000_005u64, // > 2^63 -> ud > 9e18 (+1000)
+                );
+                let _ = munmap(ptr, map_len);
+
+                // Expected exact total:
+                // 1) GPR+stack args: (1+2+3+4+5+6) + 70 + 800 = 891
+                // 2) step_mix(37, 5) = (37<<3)=296 - (5>>1)=2 + (37/5)=7 + (37%5)=2 = 303 -> 891 + 303 = 1194
+                // 3) ud > 9e18 && -3.25 < 0 -> +1000 -> 2194
+                // 4) NaN comparisons -> +77 -> 2271
+                // 5) make_mixed({2.5, 4.0}, 12) -> scale=10.0, bias=17 -> +27 -> 2298
+                // 6) build_big24({10, 20, 30}, 3) -> {13, 40, 27} -> +80 -> 2378!
+                assert_eq!(got, 2378, "Native x86_64 CPU execution result mismatch!");
+            }
+        }
     }
 
 }

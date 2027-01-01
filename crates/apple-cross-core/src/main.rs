@@ -8,7 +8,7 @@ use apple_cross_core::asc_jwt::{
 };
 use apple_cross_core::auto_pch::{run_plan_pch, PlanPchConfig};
 use apple_cross_core::gpu_cc::{
-    load_hybrid_config_from_compile_commands, run_gpu_bench, run_gpu_compile,
+    load_hybrid_config_from_compile_commands, run_gpu_bench,
     run_gpu_hybrid_compile, run_gpu_mega_compile, run_gpu_swift_scan, GpuCompileConfig,
     GpuHybridCompileConfig, GpuMegaCompileConfig,
 };
@@ -1596,6 +1596,7 @@ fn cmd_gpu_compile(args: &[String]) -> i32 {
     let mut platform = "macos".to_string();
     let mut deploy = "15.0".to_string();
     let mut backend = "auto".to_string();
+    let mut target_arch = "arm64".to_string();
     let mut include_dirs: Vec<PathBuf> = Vec::new();
     let mut defines: Vec<String> = Vec::new();
     let mut i = 0;
@@ -1620,6 +1621,10 @@ fn cmd_gpu_compile(args: &[String]) -> i32 {
             }
             "--gpu-backend" | "--backend" if i + 1 < args.len() => {
                 backend = args[i + 1].clone();
+                i += 2;
+            }
+            "--arch" | "--target-arch" if i + 1 < args.len() => {
+                target_arch = args[i + 1].clone();
                 i += 2;
             }
             "-I" if i + 1 < args.len() => {
@@ -1664,7 +1669,7 @@ fn cmd_gpu_compile(args: &[String]) -> i32 {
         || std::env::var("APPLE_CROSS_GPU_DAEMON")
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
             .unwrap_or(false);
-    if use_d {
+    if use_d && (target_arch == "arm64" || target_arch == "aarch64") {
         if let Ok(pj) = serde_json::to_string(&gcfg) {
             if let Some(dr) = gpu_daemon::try_forward_to_daemon("gpu-compile", &pj) {
                 if dr.ok {
@@ -1674,7 +1679,7 @@ fn cmd_gpu_compile(args: &[String]) -> i32 {
             }
         }
     }
-    match run_gpu_compile(&gcfg) {
+    match apple_cross_core::gpu_cc::run_gpu_compile_for_arch(&gcfg, &target_arch) {
         Ok(rep) => {
             println!("{}", serde_json::to_string(&rep).unwrap());
             0
@@ -1990,6 +1995,8 @@ struct WholeProjectBuildSpec {
     output_dir: PathBuf,
     #[serde(default = "default_wp_backend")]
     gpu_backend: String,
+    #[serde(default)]
+    direct_link: bool,
     units: Vec<WholeProjectUnitSpec>,
 }
 
@@ -2013,6 +2020,9 @@ fn default_wp_backend() -> String {
 struct WholeProjectModeTiming {
     mode: String,
     gpu_backend_used: String,
+    direct_link_used: bool,
+    zero_obj_disk_writes: bool,
+    zero_lld_subprocess: bool,
     total_tus: usize,
     gpu_c99_tus_succeeded: usize,
     clang_pch_clusters: usize,
@@ -2027,6 +2037,77 @@ struct WholeProjectModeTiming {
     total_wall_ms: f64,
     binary_bytes: u64,
     dmg_bytes: u64,
+}
+
+fn has_warm_fmodules_pcm_cache(units: &[WholeProjectUnitSpec], indices: &[usize]) -> bool {
+    for &idx in indices {
+        let cflags = &units[idx].cflags;
+        let uses_modules = cflags.iter().any(|f| f == "-fmodules");
+        if !uses_modules {
+            continue;
+        }
+        let mut k = 0usize;
+        while k < cflags.len() {
+            let f = cflags[k].as_str();
+            let cache_dir_opt = if let Some(rest) = f.strip_prefix("-fmodules-cache-path=") {
+                Some(PathBuf::from(rest))
+            } else if f == "-fmodules-cache-path" && k + 1 < cflags.len() {
+                k += 1;
+                Some(PathBuf::from(&cflags[k]))
+            } else {
+                None
+            };
+            if let Some(cdir) = cache_dir_opt {
+                if dir_contains_pcm_recursive(&cdir, 0) {
+                    return true;
+                }
+            }
+            k += 1;
+        }
+    }
+    false
+}
+
+fn dir_contains_pcm_recursive(dir: &Path, depth: usize) -> bool {
+    if depth > 3 || !dir.is_dir() {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("pcm") {
+            return true;
+        }
+        if p.is_dir() && dir_contains_pcm_recursive(&p, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_link_libs_from_flags(flags: &[String]) -> Vec<String> {
+    let mut libs = Vec::new();
+    let mut i = 0usize;
+    while i < flags.len() {
+        let f = flags[i].as_str();
+        if f == "-framework" && i + 1 < flags.len() {
+            libs.push(format!("framework:{}", flags[i + 1]));
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = f.strip_prefix("-l") {
+            if !rest.is_empty() {
+                libs.push(rest.to_string());
+            } else if i + 1 < flags.len() {
+                libs.push(flags[i + 1].clone());
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    libs
 }
 
 fn run_whole_project_once(
@@ -2086,6 +2167,14 @@ fn run_whole_project_once(
         "disabled (clang+lld)".to_string()
     };
 
+    let want_direct_link = gpu_on
+        && (spec.direct_link
+            || std::env::var("APPLE_CROSS_DIRECT_LINK")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false));
+    let mut in_mem_c99_objs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut zero_obj_disk_writes = false;
+
     if gpu_on {
         let mut mega_specs = Vec::new();
         let mut mega_map = Vec::new();
@@ -2109,7 +2198,57 @@ fn run_whole_project_once(
                 clang_indices.push(idx);
             }
         }
-        if !mega_specs.is_empty() {
+        if want_direct_link && clang_indices.is_empty() && !mega_specs.is_empty() {
+            // In-Memory Fast Path: ZERO `.o` disk writes! Keep all `MH_OBJECT` buffers purely in RAM!
+            let raw_srcs: Vec<Result<String, String>> = mega_specs
+                .iter()
+                .map(|ms| {
+                    std::fs::read_to_string(&ms.input)
+                        .map_err(|e| format!("Failed reading {}: {e}", ms.input.display()))
+                })
+                .collect();
+            if let Ok(plain_srcs) = raw_srcs.into_iter().collect::<Result<Vec<String>, _>>() {
+                let mem_tus: Vec<core_sdk::gpu_cc::InMemoryMegaTu<'_>> = mega_specs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, ms)| core_sdk::gpu_cc::InMemoryMegaTu {
+                        raw_src: &plain_srcs[k],
+                        src_dir: ms.input.parent(),
+                        include_dirs: &ms.include_dirs,
+                        defines: &ms.defines,
+                    })
+                    .collect();
+                let mem_out = core_sdk::gpu_cc::compile_c_objc_mega_batch_in_memory(
+                    &mem_tus,
+                    &spec.platform,
+                    &spec.deployment_target,
+                    pref,
+                );
+                backend_used = mem_out.backend_used;
+                let mut failed_local = Vec::new();
+                for (local_i, res) in mem_out.objects.into_iter().enumerate() {
+                    let orig_idx = mega_map[local_i];
+                    match res {
+                        Ok((bytes, _rep)) => {
+                            in_mem_c99_objs.push((format!("tu_{orig_idx}.o"), bytes));
+                        }
+                        Err(_) => {
+                            failed_local.push(orig_idx);
+                        }
+                    }
+                }
+                gpu_c99_ok = in_mem_c99_objs.len();
+                if failed_local.is_empty() {
+                    zero_obj_disk_writes = true;
+                } else {
+                    // Partial Fail-Open: flush succeeded `.o` buffers to disk and let Clang compile the rest!
+                    for (lbl, bytes) in in_mem_c99_objs.drain(..) {
+                        let _ = std::fs::write(obj_dir.join(lbl), bytes);
+                    }
+                    clang_indices.extend(failed_local);
+                }
+            }
+        } else if !mega_specs.is_empty() {
             let mcfg = GpuMegaCompileConfig {
                 platform: spec.platform.clone(),
                 deployment_target: spec.deployment_target.clone(),
@@ -2150,7 +2289,11 @@ fn run_whole_project_once(
     let mut pch_clusters = 0usize;
     let mut pch_path_per_idx: std::collections::HashMap<usize, PathBuf> =
         std::collections::HashMap::new();
-    if gpu_on && clang_indices.len() >= 3 {
+    // Warm-Module Fast Path: Auto-bypass redundant `.pch` generation when `-fmodules` already has warm `.pcm` cache!
+    if gpu_on
+        && clang_indices.len() >= 3
+        && !has_warm_fmodules_pcm_cache(&spec.units, &clang_indices)
+    {
         let mut plan_units = Vec::new();
         for (u_pos, &idx) in clang_indices.iter().enumerate() {
             let u = &spec.units[idx];
@@ -2265,72 +2408,164 @@ fn run_whole_project_once(
     }
     let compile_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
 
-    let t_pre = std::time::Instant::now();
-    let mut lld_inputs: Vec<PathBuf> = Vec::new();
+    let exe_path = macos_dir.join(&spec.project_name);
+    let ident = format!("dev.applecross.{}", spec.project_name.to_lowercase());
+    let info_plist_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n         <plist version=\"1.0\"><dict>\n         <key>CFBundleExecutable</key><string>{}</string>\n         <key>CFBundleIdentifier</key><string>{}</string>\n         <key>CFBundleName</key><string>{}</string>\n         <key>CFBundlePackageType</key><string>APPL</string>\n         <key>CFBundleShortVersionString</key><string>1.0</string>\n         </dict></plist>\n",
+        spec.project_name, ident, spec.project_name
+    );
+    std::fs::write(app_dir.join("Contents/Info.plist"), info_plist_xml.as_bytes())
+        .map_err(|e| e.to_string())?;
+
     let mut prelinked_merged = 0usize;
     let mut prelinked_relocs = 0usize;
-    if gpu_on && all_objs.len() >= 2 {
-        let merged_o = work_dir.join("whole_project_prelinked.o");
-        let prep = run_gpu_prelink(&GpuPrelinkConfig {
-            inputs: all_objs,
-            output: merged_o.clone(),
-            gpu_backend: spec.gpu_backend.clone(),
+    let mut prelink_ms = 0.0f64;
+    let mut lld_link_ms = 0.0f64;
+    let mut codesign_ms = 0.0f64;
+    let mut direct_link_used = false;
+    let mut zero_lld_subprocess = false;
+
+    // In-Memory Direct Link: Zero-`.o` Disk + Zero-`ld64.lld` In-Memory Direct `MH_EXECUTE` Link + In-Memory GPU `sign_macho_bytes`!
+    if want_direct_link {
+        let link_libs = extract_link_libs_from_flags(&spec.link_flags);
+        let direct_attempt = if zero_obj_disk_writes && !in_mem_c99_objs.is_empty() {
+            let refs: Vec<(&str, &[u8])> = in_mem_c99_objs
+                .iter()
+                .map(|(n, b)| (n.as_str(), b.as_slice()))
+                .collect();
+            core_macho::gpu_direct_linker::link_macho_executable_in_memory(
+                &refs,
+                &spec.platform,
+                &spec.deployment_target,
+                &link_libs,
+                None,
+                pref,
+            )
+        } else {
+            let mut disk_bufs: Vec<(String, Vec<u8>)> = Vec::with_capacity(all_objs.len());
+            for p in &all_objs {
+                let data = std::fs::read(p)
+                    .map_err(|e| format!("Failed reading {}: {e}", p.display()))?;
+                disk_bufs.push((p.to_string_lossy().into_owned(), data));
+            }
+            let refs: Vec<(&str, &[u8])> = disk_bufs
+                .iter()
+                .map(|(n, b)| (n.as_str(), b.as_slice()))
+                .collect();
+            core_macho::gpu_direct_linker::link_macho_executable_in_memory(
+                &refs,
+                &spec.platform,
+                &spec.deployment_target,
+                &link_libs,
+                None,
+                pref,
+            )
+        };
+
+        if let Ok((unsigned_exe, drep)) = direct_attempt {
+            direct_link_used = true;
+            zero_lld_subprocess = true;
+            prelinked_merged = drep.input_objects_count;
+            prelinked_relocs = drep.chained_binds_count + drep.chained_rebases_count;
+            prelink_ms = drep.prelink_ms;
+            lld_link_ms = drep.final_layout_and_fixup_ms;
+
+            let t_cs = std::time::Instant::now();
+            let (signed_exe, _slices, _is_uni) = core_crypto::codesign::sign_macho_bytes(
+                &unsigned_exe,
+                &ident,
+                Some(info_plist_xml.as_bytes()),
+                None,
+                None,
+                false,
+            )?;
+            std::fs::write(&exe_path, &signed_exe)
+                .map_err(|e| format!("Failed writing signed executable {}: {e}", exe_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&exe_path) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    let _ = std::fs::set_permissions(&exe_path, perms);
+                }
+            }
+            codesign_ms = t_cs.elapsed().as_secs_f64() * 1000.0;
+        } else if zero_obj_disk_writes {
+            // Automatic Fail-Open to `gpu-prelink` + `ld64.lld` (e.g. ObjC metadata / C++ EH sections):
+            // materialize RAM `.o` buffers to `obj_dir` cleanly!
+            zero_obj_disk_writes = false;
+            for (idx, (_lbl, bytes)) in in_mem_c99_objs.iter().enumerate() {
+                std::fs::write(&all_objs[idx], bytes)
+                    .map_err(|e| format!("Fail-open object write failed: {e}"))?;
+            }
+        }
+    }
+
+    if !direct_link_used {
+        let t_pre = std::time::Instant::now();
+        let mut lld_inputs: Vec<PathBuf> = Vec::new();
+        if gpu_on && all_objs.len() >= 2 {
+            let merged_o = work_dir.join("whole_project_prelinked.o");
+            let prep = run_gpu_prelink(&GpuPrelinkConfig {
+                inputs: all_objs,
+                output: merged_o.clone(),
+                gpu_backend: spec.gpu_backend.clone(),
+            })?;
+            prelinked_merged = prep.object_members_merged;
+            prelinked_relocs = prep.total_relocations_remapped;
+            lld_inputs.push(merged_o);
+        } else {
+            lld_inputs = all_objs;
+        }
+        prelink_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        let t_lld = std::time::Instant::now();
+        let minos_ver = if spec.deployment_target.matches('.').count() == 1 {
+            format!("{}.0", spec.deployment_target)
+        } else {
+            spec.deployment_target.clone()
+        };
+        let mut lcmd = std::process::Command::new(&spec.lld_bin);
+        lcmd.arg("-arch")
+            .arg("arm64")
+            .arg("-platform_version")
+            .arg(&spec.platform)
+            .arg(&minos_ver)
+            .arg(&minos_ver)
+            .arg("-syslibroot")
+            .arg(&spec.sdk_root)
+            .arg("-dead_strip")
+            .arg("-lSystem");
+        lcmd.args(&spec.link_flags);
+        for inp in &lld_inputs {
+            lcmd.arg(inp);
+        }
+        lcmd.arg("-o").arg(&exe_path);
+        let lout = lcmd.output().map_err(|e| format!("lld spawn failed: {e}"))?;
+        if !lout.status.success() {
+            return Err(format!(
+                "ld64.lld failed: {}",
+                String::from_utf8_lossy(&lout.stderr)
+            ));
+        }
+        lld_link_ms = t_lld.elapsed().as_secs_f64() * 1000.0;
+
+        let t_cs = std::time::Instant::now();
+        let _ = run_codesign_adhoc(&CodesignAdhocConfig {
+            target_path: exe_path.clone(),
+            identifier: Some(ident),
+            entitlements_xml_file: None,
+            extension_entitlements: std::collections::BTreeMap::new(),
+            hardened_runtime: false,
+            deep: false,
+            p12_file: None,
+            p12_password_file: None,
+            p12_password: None,
+            cert_sha1: None,
         })?;
-        prelinked_merged = prep.object_members_merged;
-        prelinked_relocs = prep.total_relocations_remapped;
-        lld_inputs.push(merged_o);
-    } else {
-        lld_inputs = all_objs;
+        codesign_ms = t_cs.elapsed().as_secs_f64() * 1000.0;
     }
-    let prelink_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-
-    let t_lld = std::time::Instant::now();
-    let exe_path = macos_dir.join(&spec.project_name);
-    let minos_ver = if spec.deployment_target.matches('.').count() == 1 {
-        format!("{}.0", spec.deployment_target)
-    } else {
-        spec.deployment_target.clone()
-    };
-    let mut lcmd = std::process::Command::new(&spec.lld_bin);
-    lcmd.arg("-arch")
-        .arg("arm64")
-        .arg("-platform_version")
-        .arg(&spec.platform)
-        .arg(&minos_ver)
-        .arg(&minos_ver)
-        .arg("-syslibroot")
-        .arg(&spec.sdk_root)
-        .arg("-dead_strip")
-        .arg("-lSystem");
-    lcmd.args(&spec.link_flags);
-    for inp in &lld_inputs {
-        lcmd.arg(inp);
-    }
-    lcmd.arg("-o").arg(&exe_path);
-    let lout = lcmd.output().map_err(|e| format!("lld spawn failed: {e}"))?;
-    if !lout.status.success() {
-        return Err(format!(
-            "ld64.lld failed: {}",
-            String::from_utf8_lossy(&lout.stderr)
-        ));
-    }
-    let lld_link_ms = t_lld.elapsed().as_secs_f64() * 1000.0;
-
-    let t_cs = std::time::Instant::now();
-    let ident = format!("dev.applecross.{}", spec.project_name.to_lowercase());
-    let _ = run_codesign_adhoc(&CodesignAdhocConfig {
-        target_path: exe_path.clone(),
-        identifier: Some(ident),
-        entitlements_xml_file: None,
-        extension_entitlements: std::collections::BTreeMap::new(),
-        hardened_runtime: false,
-        deep: false,
-        p12_file: None,
-        p12_password_file: None,
-        p12_password: None,
-        cert_sha1: None,
-    })?;
-    let codesign_ms = t_cs.elapsed().as_secs_f64() * 1000.0;
 
     let t_dmg = std::time::Instant::now();
     let dmg_path = work_dir.join(format!("{}.dmg", spec.project_name));
@@ -2351,6 +2586,9 @@ fn run_whole_project_once(
     Ok(WholeProjectModeTiming {
         mode: mode_tag.to_string(),
         gpu_backend_used: backend_used,
+        direct_link_used,
+        zero_obj_disk_writes,
+        zero_lld_subprocess,
         total_tus: spec.units.len(),
         gpu_c99_tus_succeeded: gpu_c99_ok,
         clang_pch_clusters: pch_clusters,
@@ -2364,7 +2602,9 @@ fn run_whole_project_once(
         dmg_pack_ms,
         total_wall_ms,
         binary_bytes: bin_bytes,
-        dmg_bytes: std::fs::metadata(work_dir.join(format!("{}.dmg", spec.project_name))).map(|m| m.len()).unwrap_or(0),
+        dmg_bytes: std::fs::metadata(work_dir.join(format!("{}.dmg", spec.project_name)))
+            .map(|m| m.len())
+            .unwrap_or(0),
     })
 }
 
@@ -2372,6 +2612,7 @@ fn cmd_gpu_build_project(args: &[String]) -> i32 {
     let mut spec_path: Option<PathBuf> = None;
     let mut gpu_mode = "ab".to_string();
     let mut threads: Option<usize> = None;
+    let mut cli_direct_link = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2387,6 +2628,9 @@ fn cmd_gpu_build_project(args: &[String]) -> i32 {
             }
             "--ab-compare" => {
                 gpu_mode = "ab".to_string();
+            }
+            "--direct-link" => {
+                cli_direct_link = true;
             }
             "--threads" => {
                 i += 1;
@@ -2412,13 +2656,16 @@ fn cmd_gpu_build_project(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let spec: WholeProjectBuildSpec = match serde_json::from_str(&raw) {
+    let mut spec: WholeProjectBuildSpec = match serde_json::from_str(&raw) {
         Ok(v) => v,
         Err(e) => {
             emit_json_error(&format!("Invalid project JSON: {e}"));
             return 1;
         }
     };
+    if cli_direct_link {
+        spec.direct_link = true;
+    }
 
     match gpu_mode.as_str() {
         "off" | "0" | "false" => match run_whole_project_once(&spec, false) {
@@ -2570,6 +2817,374 @@ fn cmd_gpu_prelink(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_lsp_bsp(args: &[String]) -> i32 {
+    let mut project_dir = PathBuf::from(".");
+    let mut sdk_root: Option<PathBuf> = None;
+    let mut platform = "ios".to_string();
+    let mut deployment_target = "17.0".to_string();
+    let mut clang_bin: Option<String> = None;
+    let mut swiftc_bin: Option<String> = None;
+    let mut emit_cc = true;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project-dir" | "--project" | "-C" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    project_dir = PathBuf::from(p);
+                }
+            }
+            "--sdk-root" | "--sdk" | "-isysroot" => {
+                i += 1;
+                sdk_root = args.get(i).map(PathBuf::from);
+            }
+            "--platform" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    platform = p.clone();
+                }
+            }
+            "--deployment-target" | "--minos" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    deployment_target = v.clone();
+                }
+            }
+            "--clang" => {
+                i += 1;
+                clang_bin = args.get(i).cloned();
+            }
+            "--swiftc" => {
+                i += 1;
+                swiftc_bin = args.get(i).cloned();
+            }
+            "--no-compile-commands" => {
+                emit_cc = false;
+            }
+            other => {
+                emit_json_error(&format!("Unknown lsp-bsp option: {other}"));
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let resolved_sdk = sdk_root
+        .or_else(|| env::var("SDKROOT").ok().map(PathBuf::from))
+        .unwrap_or_else(|| project_dir.join(".apple-cross-sdk"));
+    let cfg = apple_cross_core::lsp_bsp::LspBspConfig {
+        project_dir,
+        sdk_root: resolved_sdk,
+        platform,
+        deployment_target,
+        clang_bin,
+        swiftc_bin,
+        emit_compile_commands: emit_cc,
+    };
+    match apple_cross_core::lsp_bsp::run_lsp_bsp(&cfg) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_sdk_symtab(args: &[String]) -> i32 {
+    let mut sdk_root: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut max_headers: usize = 512;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sdk-root" | "--sdk" | "-isysroot" => {
+                i += 1;
+                sdk_root = args.get(i).map(PathBuf::from);
+            }
+            "--output" | "-o" => {
+                i += 1;
+                output = args.get(i).map(PathBuf::from);
+            }
+            "--max-headers" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                    max_headers = v;
+                }
+            }
+            other => {
+                emit_json_error(&format!("Unknown sdk-symtab option: {other}"));
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(root) = sdk_root else {
+        emit_json_error("sdk-symtab requires --sdk-root <path-to-.sdk>");
+        return 2;
+    };
+    let cfg = core_sdk::sdk_symtab::SdkSymtabConfig {
+        sdk_root: root,
+        output,
+        max_headers,
+    };
+    match core_sdk::sdk_symtab::run_sdk_symtab(&cfg) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_gpu_direct_link(args: &[String]) -> i32 {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut x86_64_inputs: Vec<PathBuf> = Vec::new();
+    let mut universal = false;
+    let mut output_kind = "executable".to_string();
+    let mut install_name: Option<String> = None;
+    let mut dyld_format = "auto".to_string();
+    let mut rpaths: Vec<String> = Vec::new();
+    let mut dynamic_linker: Option<String> = None;
+    let mut headers_dir: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut platform = "macos".to_string();
+    let mut deployment_target = "15.0".to_string();
+    let mut sdk_root: Option<PathBuf> = None;
+    let mut link_libs: Vec<String> = Vec::new();
+    let mut entry_symbol: Option<String> = None;
+    let mut gpu_backend = "auto".to_string();
+    let mut sign_adhoc = false;
+    let mut sign_id: Option<String> = None;
+    let mut threads: Option<usize> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" | "--arm64-input" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    inputs.push(PathBuf::from(p));
+                }
+            }
+            "--x86-64-input" | "--x64-input" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    x86_64_inputs.push(PathBuf::from(p));
+                }
+                universal = true;
+            }
+            "--universal" => {
+                universal = true;
+            }
+            "--dylib" | "-dynamiclib" => {
+                output_kind = "dylib".to_string();
+            }
+            "--bundle" | "-bundle" => {
+                output_kind = "bundle".to_string();
+            }
+            "--framework-out" | "--emit-framework" => {
+                output_kind = "framework".to_string();
+            }
+            "--output-kind" => {
+                i += 1;
+                if let Some(k) = args.get(i) {
+                    output_kind = k.clone();
+                }
+            }
+            "--install-name" | "-install_name" => {
+                i += 1;
+                install_name = args.get(i).cloned();
+            }
+            "--dyld-format" => {
+                i += 1;
+                if let Some(df) = args.get(i) {
+                    dyld_format = df.clone();
+                }
+            }
+            "--rpath" | "-rpath" => {
+                i += 1;
+                if let Some(rp) = args.get(i) {
+                    rpaths.push(rp.clone());
+                }
+            }
+            "--dynamic-linker" | "-dynamic-linker" => {
+                i += 1;
+                dynamic_linker = args.get(i).cloned();
+            }
+            "--headers-dir" => {
+                i += 1;
+                headers_dir = args.get(i).map(PathBuf::from);
+            }
+            "-weak_framework" => {
+                i += 1;
+                if let Some(fw) = args.get(i) {
+                    link_libs.push(format!("weak_framework:{fw}"));
+                }
+            }
+            "-weak_library" => {
+                i += 1;
+                if let Some(lb) = args.get(i) {
+                    link_libs.push(format!("weak:{lb}"));
+                }
+            }
+            "-reexport_library" => {
+                i += 1;
+                if let Some(lb) = args.get(i) {
+                    link_libs.push(format!("reexport:{lb}"));
+                }
+            }
+            "--output" | "-o" => {
+                i += 1;
+                output = args.get(i).map(PathBuf::from);
+            }
+            "--platform" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    platform = p.clone();
+                }
+            }
+            "--deployment-target" | "--minos" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    deployment_target = v.clone();
+                }
+            }
+            "--sdk-root" | "-syslibroot" => {
+                i += 1;
+                sdk_root = args.get(i).map(PathBuf::from);
+            }
+            "-framework" => {
+                i += 1;
+                if let Some(fw) = args.get(i) {
+                    link_libs.push(format!("framework:{fw}"));
+                }
+            }
+            "-l" => {
+                i += 1;
+                if let Some(lb) = args.get(i) {
+                    link_libs.push(lb.clone());
+                }
+            }
+            "--entry" | "-e" => {
+                i += 1;
+                entry_symbol = args.get(i).cloned();
+            }
+            "--gpu-backend" => {
+                i += 1;
+                if let Some(b) = args.get(i) {
+                    gpu_backend = b.clone();
+                }
+            }
+            "--codesign" => {
+                sign_adhoc = true;
+            }
+            "--identifier" => {
+                i += 1;
+                sign_id = args.get(i).cloned();
+                sign_adhoc = true;
+            }
+            "--threads" => {
+                i += 1;
+                threads = args.get(i).and_then(|s| s.parse::<usize>().ok());
+            }
+            "--daemon" => {}
+            other if other.starts_with("-l") && other.len() > 2 => {
+                link_libs.push(other[2..].to_string());
+            }
+            other if !other.starts_with('-') => {
+                inputs.push(PathBuf::from(other));
+            }
+            other => {
+                emit_json_error(&format!("Unknown gpu-direct-link option: {other}"));
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(out_path) = output else {
+        emit_json_error("gpu-direct-link requires --output <executable>");
+        return 2;
+    };
+    if inputs.is_empty() {
+        emit_json_error("gpu-direct-link requires at least one `.o` or `.a` input");
+        return 2;
+    }
+    configure_threads(threads);
+    let dcfg = core_macho::gpu_direct_linker::GpuDirectLinkConfig {
+        inputs,
+        x86_64_inputs,
+        universal,
+        output: out_path.clone(),
+        output_kind,
+        install_name,
+        dyld_format,
+        rpaths,
+        dynamic_linker,
+        headers_dir,
+        bundle_id: sign_id.clone(),
+        platform,
+        deployment_target,
+        sdk_root,
+        link_libs,
+        entry_symbol,
+        gpu_backend,
+    };
+    let use_daemon = args.iter().any(|x| x == "--daemon")
+        || std::env::var("APPLE_CROSS_GPU_DAEMON")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false);
+    if use_daemon && !sign_adhoc {
+        if let Ok(pj) = serde_json::to_string(&dcfg) {
+            if let Some(dr) = gpu_daemon::try_forward_to_daemon("gpu-direct-link", &pj) {
+                if dr.ok {
+                    println!("{}", dr.result_json);
+                    return 0;
+                }
+            }
+        }
+    }
+    match core_macho::gpu_direct_linker::run_gpu_direct_link(&dcfg) {
+        Ok(rep) => {
+            if sign_adhoc {
+                let ident = sign_id.unwrap_or_else(|| {
+                    out_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("a.out")
+                        .to_string()
+                });
+                let deep_sign = out_path.is_dir();
+                if let Err(e) = run_codesign_adhoc(&CodesignAdhocConfig {
+                    target_path: out_path,
+                    identifier: Some(ident),
+                    entitlements_xml_file: None,
+                    extension_entitlements: std::collections::BTreeMap::new(),
+                    hardened_runtime: false,
+                    deep: deep_sign,
+                    p12_file: None,
+                    p12_password_file: None,
+                    p12_password: None,
+                    cert_sha1: None,
+                }) {
+                    emit_json_error(&format!("gpu-direct-link codesign failed: {e}"));
+                    return 1;
+                }
+            }
+            println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
 fn cmd_shader_compile(args: &[String]) -> i32 {
     let mut chain = String::new();
     let mut input_path: Option<PathBuf> = None;
@@ -2683,8 +3298,1401 @@ fn cmd_shader_matrix(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_icon_gen(args: &[String]) -> i32 {
+    let mut input_path: Option<PathBuf> = None;
+    let mut output_path: Option<PathBuf> = None;
+    let mut mode = "icns".to_string();
+    let mut size: Option<u32> = None;
+    let mut opaque_rgb = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" if i + 1 < args.len() => {
+                input_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output" | "-o" if i + 1 < args.len() => {
+                output_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--mode" if i + 1 < args.len() => {
+                mode = args[i + 1].clone();
+                i += 2;
+            }
+            "--size" if i + 1 < args.len() => {
+                size = args[i + 1].parse::<u32>().ok();
+                i += 2;
+            }
+            "--opaque-rgb" => {
+                opaque_rgb = true;
+                i += 1;
+            }
+            other => {
+                emit_json_error(&format!("icon-gen: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let (Some(inp), Some(out)) = (input_path, output_path) else {
+        emit_json_error("icon-gen requires --input <src.png> --output <dst>");
+        return 2;
+    };
+    match apple_cross_core::apple_assets::run_icon_gen(&apple_cross_core::apple_assets::IconGenConfig {
+        input_path: inp,
+        output_path: out,
+        mode,
+        size,
+        opaque_rgb,
+    }) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_car_compile(args: &[String]) -> i32 {
+    let mut xcassets_dirs: Vec<PathBuf> = Vec::new();
+    let mut output_dir: Option<PathBuf> = None;
+    let mut platform = "ios".to_string();
+    let mut swift_symbols_out: Option<PathBuf> = None;
+    let mut module_visibility = "internal".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--xcassets" | "--input" if i + 1 < args.len() => {
+                xcassets_dirs.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output-dir" | "--output" | "-o" if i + 1 < args.len() => {
+                output_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--platform" if i + 1 < args.len() => {
+                platform = args[i + 1].clone();
+                i += 2;
+            }
+            "--swift-symbols-out" if i + 1 < args.len() => {
+                swift_symbols_out = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--visibility" if i + 1 < args.len() => {
+                module_visibility = args[i + 1].clone();
+                i += 2;
+            }
+            other => {
+                emit_json_error(&format!("car-compile: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let Some(out_dir) = output_dir else {
+        emit_json_error("car-compile requires --xcassets <Assets.xcassets> --output-dir <dir>");
+        return 2;
+    };
+    match apple_cross_core::apple_assets::run_car_compile(
+        &apple_cross_core::apple_assets::CarCompileConfig {
+            xcassets_dirs,
+            output_dir: out_dir,
+            platform,
+            swift_symbols_out,
+            module_visibility,
+        },
+    ) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_pkg_pack(args: &[String]) -> i32 {
+    let mut source_path: Option<PathBuf> = None;
+    let mut output_path: Option<PathBuf> = None;
+    let mut bundle_id = "com.example.pkg".to_string();
+    let mut version = "1.0.0".to_string();
+    let mut install_location = "/Applications".to_string();
+    let mut scripts_dir: Option<PathBuf> = None;
+    let mut product_archive = false;
+    let mut title: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source" | "--input" if i + 1 < args.len() => {
+                source_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output" | "-o" if i + 1 < args.len() => {
+                output_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--bundle-id" | "--identifier" if i + 1 < args.len() => {
+                bundle_id = args[i + 1].clone();
+                i += 2;
+            }
+            "--version" if i + 1 < args.len() => {
+                version = args[i + 1].clone();
+                i += 2;
+            }
+            "--install-location" if i + 1 < args.len() => {
+                install_location = args[i + 1].clone();
+                i += 2;
+            }
+            "--scripts-dir" if i + 1 < args.len() => {
+                scripts_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--product-archive" => {
+                product_archive = true;
+                i += 1;
+            }
+            "--title" if i + 1 < args.len() => {
+                title = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                emit_json_error(&format!("pkg-pack: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let (Some(src), Some(out)) = (source_path, output_path) else {
+        emit_json_error("pkg-pack requires --source <App.app> --output <out.pkg>");
+        return 2;
+    };
+    match apple_cross_core::pkg_pack::run_pkg_pack(&apple_cross_core::pkg_pack::PkgPackConfig {
+        source_path: src,
+        output_path: out,
+        bundle_id,
+        version,
+        install_location,
+        scripts_dir,
+        product_archive,
+        title,
+    }) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_xcframework_pack(args: &[String]) -> i32 {
+    let mut output_path: Option<PathBuf> = None;
+    let mut slices: Vec<apple_cross_core::xcfw::XcframeworkSliceSpec> = Vec::new();
+    let mut headers_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" | "-o" if i + 1 < args.len() => {
+                output_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--headers" if i + 1 < args.len() => {
+                headers_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            // Format: `--slice <platform>[:<variant>]=<binary_path>` (e.g. `ios=libfoo_ios.a` or `ios:simulator=libfoo_sim.a`)
+            "--slice" if i + 1 < args.len() => {
+                let spec_str = &args[i + 1];
+                let Some((lhs, rhs)) = spec_str.split_once('=') else {
+                    emit_json_error("xcframework-pack --slice expects <platform>[:<variant>]=<path>");
+                    return 2;
+                };
+                let (plat, var) = match lhs.split_once(':') {
+                    Some((p, v)) => (p.to_string(), Some(v.to_string())),
+                    None => (lhs.to_string(), None),
+                };
+                slices.push(apple_cross_core::xcfw::XcframeworkSliceSpec {
+                    binary_path: PathBuf::from(rhs),
+                    headers_dir: headers_dir.clone(),
+                    platform: plat,
+                    variant: var,
+                    arches: Vec::new(),
+                });
+                i += 2;
+            }
+            other => {
+                emit_json_error(&format!("xcframework-pack: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let Some(out) = output_path else {
+        emit_json_error("xcframework-pack requires --output <Out.xcframework> --slice <plat>=<lib>");
+        return 2;
+    };
+    for s in &mut slices {
+        if s.headers_dir.is_none() {
+            s.headers_dir = headers_dir.clone();
+        }
+    }
+    match apple_cross_core::xcfw::run_xcframework_pack(
+        &apple_cross_core::xcfw::XcframeworkPackConfig {
+            output_path: out,
+            slices,
+        },
+    ) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_verify_artifact(args: &[String]) -> i32 {
+    let mut path: Option<PathBuf> = None;
+    let mut require_signed = true;
+    let mut strict_codesign = true;
+    let mut require_authentic_ui = false;
+    let mut ui_stack: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--path" if i + 1 < args.len() => {
+                path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--no-require-signed" => {
+                require_signed = false;
+                strict_codesign = false;
+                i += 1;
+            }
+            "--no-strict-codesign" => {
+                strict_codesign = false;
+                i += 1;
+            }
+            "--require-authentic-ui" => {
+                require_authentic_ui = true;
+                i += 1;
+            }
+            "--ui-stack" if i + 1 < args.len() => {
+                ui_stack = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if !other.starts_with('-') && path.is_none() => {
+                path = Some(PathBuf::from(other));
+                i += 1;
+            }
+            other => {
+                emit_json_error(&format!("verify-artifact: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let Some(target) = path else {
+        emit_json_error("verify-artifact requires <artifact_path>");
+        return 2;
+    };
+    match apple_cross_core::artifact_verify::run_artifact_verify(
+        &apple_cross_core::artifact_verify::ArtifactVerifyConfig {
+            path: target,
+            require_signed,
+            strict_codesign,
+            require_authentic_ui,
+            ui_stack,
+        },
+    ) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            if rep.ok { 0 } else { 1 }
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_build_lean(args: &[String]) -> i32 {
+    let mut project_dir: Option<PathBuf> = None;
+    let mut output_dir: Option<PathBuf> = None;
+    let mut module_name = "LeanSyncCore".to_string();
+    let mut bundle_id = "org.leanprover.synccore".to_string();
+    let mut platform = "macos".to_string();
+    let mut deployment_target = String::new();
+    let mut output_format = "staticlib".to_string();
+    let mut lean_bin: Option<PathBuf> = None;
+    let mut lean_runtime_dir: Option<PathBuf> = None;
+    let mut runtime_profile = "auto".to_string();
+    let mut arch = "arm64".to_string();
+    let mut install_name: Option<String> = None;
+    let mut dyld_format = "auto".to_string();
+    let mut universal = false;
+    let mut sdk_root: Option<PathBuf> = None;
+    let mut gpu_backend = "auto".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project-dir" | "--input" if i + 1 < args.len() => {
+                project_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output-dir" | "--output" | "-o" if i + 1 < args.len() => {
+                output_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--module-name" | "--app-name" if i + 1 < args.len() => {
+                module_name = args[i + 1].clone();
+                i += 2;
+            }
+            "--bundle-id" if i + 1 < args.len() => {
+                bundle_id = args[i + 1].clone();
+                i += 2;
+            }
+            "--platform" if i + 1 < args.len() => {
+                platform = args[i + 1].clone();
+                i += 2;
+            }
+            "--deployment-target" if i + 1 < args.len() => {
+                deployment_target = args[i + 1].clone();
+                i += 2;
+            }
+            "--output-format" | "--format" if i + 1 < args.len() => {
+                output_format = args[i + 1].clone();
+                i += 2;
+            }
+            "--lean-bin" if i + 1 < args.len() => {
+                lean_bin = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--lean-runtime-dir" if i + 1 < args.len() => {
+                lean_runtime_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--runtime-profile" if i + 1 < args.len() => {
+                runtime_profile = args[i + 1].clone();
+                i += 2;
+            }
+            "--arch" if i + 1 < args.len() => {
+                arch = args[i + 1].clone();
+                if arch.eq_ignore_ascii_case("universal") {
+                    universal = true;
+                }
+                i += 2;
+            }
+            "--install-name" if i + 1 < args.len() => {
+                install_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--dyld-format" if i + 1 < args.len() => {
+                dyld_format = args[i + 1].clone();
+                i += 2;
+            }
+            "--universal" => {
+                universal = true;
+                arch = "universal".to_string();
+                i += 1;
+            }
+            "--sdk-root" if i + 1 < args.len() => {
+                sdk_root = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--gpu-backend" if i + 1 < args.len() => {
+                gpu_backend = args[i + 1].clone();
+                i += 2;
+            }
+            other => {
+                emit_json_error(&format!("build-lean: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let (Some(proj), Some(out_d)) = (project_dir, output_dir) else {
+        emit_json_error("build-lean requires --project-dir <dir> --output-dir <dir>");
+        return 2;
+    };
+    if deployment_target.is_empty() {
+        deployment_target = match platform.to_ascii_lowercase().as_str() {
+            "ios" | "iphoneos" | "iossimulator" | "ios-simulator" => "16.0".to_string(),
+            "tvos" => "17.0".to_string(),
+            "watchos" => "10.0".to_string(),
+            "xros" | "visionos" => "2.0".to_string(),
+            _ => "15.0".to_string(),
+        };
+    }
+    match apple_cross_core::lean_apple::run_build_lean(
+        &apple_cross_core::lean_apple::BuildLeanConfig {
+            project_dir: proj,
+            output_dir: out_d,
+            module_name,
+            bundle_id,
+            platform,
+            deployment_target,
+            output_format,
+            lean_bin,
+            lean_runtime_dir,
+            runtime_profile,
+            arch,
+            universal,
+            install_name,
+            dyld_format,
+            sdk_root,
+            gpu_backend,
+        },
+    ) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_build_lean_rust(args: &[String]) -> i32 {
+    let mut project_dir: Option<PathBuf> = None;
+    let mut output_dir: Option<PathBuf> = None;
+    let mut rust_sources: Vec<PathBuf> = Vec::new();
+    let mut module_name = "SyncVaultCore".to_string();
+    let mut bundle_id = "org.leanprover.syncvault".to_string();
+    let mut platform = "macos".to_string();
+    let mut deployment_target = String::new();
+    let mut output_format = "staticlib".to_string();
+    let mut stack = "lean-rust".to_string();
+    let mut arch = "arm64".to_string();
+    let mut runtime_profile = "auto".to_string();
+    let mut install_name: Option<String> = None;
+    let mut dyld_format = "auto".to_string();
+    let mut lean_bin: Option<PathBuf> = None;
+    let mut rustc_bin: Option<PathBuf> = None;
+    let mut universal = false;
+    let mut sdk_root: Option<PathBuf> = None;
+    let mut gpu_backend = "auto".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project-dir" | "--input" if i + 1 < args.len() => {
+                project_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output-dir" | "--output" | "-o" if i + 1 < args.len() => {
+                output_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--rust-src" | "--rust-source" if i + 1 < args.len() => {
+                rust_sources.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--module-name" | "--app-name" if i + 1 < args.len() => {
+                module_name = args[i + 1].clone();
+                i += 2;
+            }
+            "--bundle-id" if i + 1 < args.len() => {
+                bundle_id = args[i + 1].clone();
+                i += 2;
+            }
+            "--platform" if i + 1 < args.len() => {
+                platform = args[i + 1].clone();
+                i += 2;
+            }
+            "--deployment-target" if i + 1 < args.len() => {
+                deployment_target = args[i + 1].clone();
+                i += 2;
+            }
+            "--output-format" | "--format" if i + 1 < args.len() => {
+                output_format = args[i + 1].clone();
+                i += 2;
+            }
+            "--lean-bin" if i + 1 < args.len() => {
+                lean_bin = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--rustc-bin" if i + 1 < args.len() => {
+                rustc_bin = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--stack" if i + 1 < args.len() => {
+                stack = args[i + 1].clone();
+                i += 2;
+            }
+            "--arch" if i + 1 < args.len() => {
+                arch = args[i + 1].clone();
+                if arch.eq_ignore_ascii_case("universal") {
+                    universal = true;
+                }
+                i += 2;
+            }
+            "--runtime-profile" if i + 1 < args.len() => {
+                runtime_profile = args[i + 1].clone();
+                i += 2;
+            }
+            "--install-name" if i + 1 < args.len() => {
+                install_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--dyld-format" if i + 1 < args.len() => {
+                dyld_format = args[i + 1].clone();
+                i += 2;
+            }
+            "--universal" => {
+                universal = true;
+                arch = "universal".to_string();
+                i += 1;
+            }
+            "--sdk-root" if i + 1 < args.len() => {
+                sdk_root = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--gpu-backend" if i + 1 < args.len() => {
+                gpu_backend = args[i + 1].clone();
+                i += 2;
+            }
+            other => {
+                emit_json_error(&format!("build-lean-rust: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let (Some(proj), Some(out_d)) = (project_dir, output_dir) else {
+        emit_json_error("build-lean-rust requires --project-dir <dir> --output-dir <dir>");
+        return 2;
+    };
+    if deployment_target.is_empty() {
+        deployment_target = match platform.to_ascii_lowercase().as_str() {
+            "ios" | "iphoneos" | "iossimulator" | "ios-simulator" => "16.0".to_string(),
+            "tvos" => "17.0".to_string(),
+            "watchos" => "10.0".to_string(),
+            "xros" | "visionos" => "2.0".to_string(),
+            _ => "15.0".to_string(),
+        };
+    }
+    match apple_cross_core::lean_rust_fusion::run_build_lean_rust(
+        &apple_cross_core::lean_rust_fusion::BuildLeanRustConfig {
+            project_dir: proj,
+            output_dir: out_d,
+            rust_sources,
+            module_name,
+            bundle_id,
+            platform,
+            deployment_target,
+            output_format,
+            stack,
+            arch,
+            runtime_profile,
+            install_name,
+            dyld_format,
+            lean_bin,
+            rustc_bin,
+            universal,
+            sdk_root,
+            gpu_backend,
+        },
+    ) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_lipo_create(args: &[String]) -> i32 {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut output: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" if i + 1 < args.len() => {
+                inputs.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output" | "-o" if i + 1 < args.len() => {
+                output = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "-create" => i += 1,
+            other if !other.starts_with('-') => {
+                inputs.push(PathBuf::from(other));
+                i += 1;
+            }
+            other => {
+                emit_json_error(&format!("lipo-create: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let Some(out_p) = output else {
+        emit_json_error("lipo-create requires --output <fat_binary> and --input <slice>...");
+        return 2;
+    };
+    match apple_cross_core::xcfw::run_lipo_create(&apple_cross_core::xcfw::LipoCreateConfig {
+        inputs,
+        output: out_p,
+    }) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_pbxproj_parse(args: &[String]) -> i32 {
+    let mut path: Option<PathBuf> = None;
+    let mut mode = "auto".to_string();
+    let mut sdk = "macosx".to_string();
+    let mut arch = "arm64".to_string();
+    let mut config_name = "Release".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--path" | "--input" | "-i" if i + 1 < args.len() => {
+                path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--mode" if i + 1 < args.len() => {
+                mode = args[i + 1].clone();
+                i += 2;
+            }
+            "--sdk" | "--platform" if i + 1 < args.len() => {
+                sdk = args[i + 1].clone();
+                i += 2;
+            }
+            "--arch" if i + 1 < args.len() => {
+                arch = args[i + 1].clone();
+                i += 2;
+            }
+            "--config" | "--configuration" if i + 1 < args.len() => {
+                config_name = args[i + 1].clone();
+                i += 2;
+            }
+            other if !other.starts_with('-') && path.is_none() => {
+                path = Some(PathBuf::from(other));
+                i += 1;
+            }
+            other => {
+                emit_json_error(&format!("pbxproj-parse: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let Some(target) = path else {
+        emit_json_error("pbxproj-parse requires --path <project.pbxproj|.xcconfig>");
+        return 2;
+    };
+    match apple_cross_core::ecosystem_builders::run_pbxproj_parse(
+        &apple_cross_core::ecosystem_builders::PbxprojParseConfig {
+            path: target,
+            mode,
+            sdk,
+            arch,
+            config_name,
+        },
+    ) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_ib_compile(args: &[String]) -> i32 {
+    let mut input_path: Option<PathBuf> = None;
+    let mut output_dir: Option<PathBuf> = None;
+    let mut module_name = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" if i + 1 < args.len() => {
+                input_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output-dir" | "--output" | "-o" if i + 1 < args.len() => {
+                output_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--module-name" | "--module" if i + 1 < args.len() => {
+                module_name = args[i + 1].clone();
+                i += 2;
+            }
+            other => {
+                emit_json_error(&format!("ib-compile: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let (Some(inp), Some(out_d)) = (input_path, output_dir) else {
+        emit_json_error("ib-compile requires --input <file.xib|.storyboard> --output-dir <dir>");
+        return 2;
+    };
+    match apple_cross_core::ecosystem_builders::run_ib_compile(
+        &apple_cross_core::ecosystem_builders::IbCompileConfig {
+            input_path: inp,
+            output_dir: out_d,
+            module_name,
+        },
+    ) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_flutter_codec(args: &[String]) -> i32 {
+    let mut mode = "encode-manifest".to_string();
+    let mut input_path: Option<PathBuf> = None;
+    let mut output_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" if i + 1 < args.len() => {
+                mode = args[i + 1].clone();
+                i += 2;
+            }
+            "--input" | "-i" if i + 1 < args.len() => {
+                input_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output" | "-o" if i + 1 < args.len() => {
+                output_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => {
+                emit_json_error(&format!("flutter-codec: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let Some(inp) = input_path else {
+        emit_json_error("flutter-codec requires --input <AssetManifest.json|AssetManifest.bin>");
+        return 2;
+    };
+    match apple_cross_core::ecosystem_builders::run_flutter_codec(
+        &apple_cross_core::ecosystem_builders::FlutterCodecConfig {
+            mode,
+            input_path: inp,
+            output_path,
+        },
+    ) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_rn_prep(args: &[String]) -> i32 {
+    let mut project_dir = PathBuf::from(".");
+    let mut hbc_path: Option<PathBuf> = None;
+    let mut stage_fonts_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project-dir" | "--input" if i + 1 < args.len() => {
+                project_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--hbc" if i + 1 < args.len() => {
+                hbc_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--stage-fonts-dir" if i + 1 < args.len() => {
+                stage_fonts_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => {
+                emit_json_error(&format!("rn-prep: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    match apple_cross_core::ecosystem_builders::run_rn_prep(
+        &apple_cross_core::ecosystem_builders::RnPrepConfig {
+            project_dir,
+            hbc_path,
+            stage_fonts_dir,
+        },
+    ) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            if rep.ok { 0 } else { 1 }
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_package_app(args: &[String]) -> i32 {
+    let mut platform = "macos".to_string();
+    let mut binary_path: Option<PathBuf> = None;
+    let mut app_name = "App".to_string();
+    let mut bundle_id = "com.example.app".to_string();
+    let mut version = "1.0.0".to_string();
+    let mut build_number = "1".to_string();
+    let mut min_os_version = String::new();
+    let mut icon_png: Option<PathBuf> = None;
+    let mut output_dir: Option<PathBuf> = None;
+    let mut emit_dmg = false;
+    let mut emit_pkg = false;
+    let mut emit_ipa = false;
+    let mut emit_tipa = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--platform" if i + 1 < args.len() => {
+                platform = args[i + 1].clone();
+                i += 2;
+            }
+            "--binary" | "--input" if i + 1 < args.len() => {
+                binary_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--app-name" if i + 1 < args.len() => {
+                app_name = args[i + 1].clone();
+                i += 2;
+            }
+            "--bundle-id" if i + 1 < args.len() => {
+                bundle_id = args[i + 1].clone();
+                i += 2;
+            }
+            "--version" if i + 1 < args.len() => {
+                version = args[i + 1].clone();
+                i += 2;
+            }
+            "--build-number" if i + 1 < args.len() => {
+                build_number = args[i + 1].clone();
+                i += 2;
+            }
+            "--min-os-version" if i + 1 < args.len() => {
+                min_os_version = args[i + 1].clone();
+                i += 2;
+            }
+            "--icon" if i + 1 < args.len() => {
+                icon_png = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output-dir" | "-o" if i + 1 < args.len() => {
+                output_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--dmg" => {
+                emit_dmg = true;
+                i += 1;
+            }
+            "--pkg" => {
+                emit_pkg = true;
+                i += 1;
+            }
+            "--ipa" => {
+                emit_ipa = true;
+                i += 1;
+            }
+            "--tipa" => {
+                emit_tipa = true;
+                i += 1;
+            }
+            other => {
+                emit_json_error(&format!("package-app: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let (Some(bin_p), Some(out_d)) = (binary_path, output_dir) else {
+        emit_json_error("package-app requires --binary <macho> --output-dir <dir>");
+        return 2;
+    };
+    let is_mac = matches!(platform.to_ascii_lowercase().as_str(), "" | "macos" | "macosx");
+    if min_os_version.is_empty() {
+        min_os_version = if is_mac { "15.0".to_string() } else { "16.0".to_string() };
+    }
+    if is_mac && !emit_dmg && !emit_pkg {
+        emit_dmg = true;
+    } else if !is_mac && !emit_ipa && !emit_tipa {
+        emit_ipa = true;
+    }
+    match apple_cross_core::ecosystem_builders::run_package_app(
+        &apple_cross_core::ecosystem_builders::PackageAppConfig {
+            platform,
+            binary_path: bin_p,
+            app_name,
+            bundle_id,
+            version,
+            build_number,
+            min_os_version,
+            icon_png,
+            output_dir: out_d,
+            emit_dmg,
+            emit_pkg,
+            emit_ipa,
+            emit_tipa,
+        },
+    ) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string(&rep).unwrap());
+            0
+        }
+        Err(e) => {
+            emit_json_error(&e);
+            1
+        }
+    }
+}
+
+fn cmd_runner_probe(args: &[String]) -> i32 {
+    let mut skip_gpu = false;
+    for a in args {
+        if a == "--skip-gpu" || a == "--cpu-only" {
+            skip_gpu = true;
+        }
+    }
+    let rep = apple_cross_core::runner_probe::run_runner_probe(skip_gpu);
+    println!("{}", serde_json::to_string(&rep).unwrap());
+    0
+}
+
+fn cmd_release_gate(args: &[String]) -> i32 {
+    let mut repo_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut target_tag = format!("v{ENGINE_VERSION}");
+    let mut floating_tag = "v3".to_string();
+    let mut github_repo = env::var("GITHUB_REPOSITORY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "ShintoKosei/apple-cross-action".to_string());
+    let mut verify_remote = false;
+    let mut extra_urls: Vec<String> = Vec::new();
+    let mut run_canaries = false;
+    let mut sdk_root: Option<PathBuf> = None;
+    let mut promote = false;
+    let mut dry_run = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo-root" if i + 1 < args.len() => {
+                repo_root = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--target-tag" | "--tag" if i + 1 < args.len() => {
+                target_tag = args[i + 1].clone();
+                i += 2;
+            }
+            "--floating-tag" if i + 1 < args.len() => {
+                floating_tag = args[i + 1].clone();
+                i += 2;
+            }
+            "--promote-floating" if i + 1 < args.len() => {
+                floating_tag = args[i + 1].clone();
+                promote = true;
+                i += 2;
+            }
+            "--promote-v3" => {
+                floating_tag = "v3".to_string();
+                promote = true;
+                i += 1;
+            }
+            "--promote-v2" => {
+                floating_tag = "v2".to_string();
+                promote = true;
+                i += 1;
+            }
+            "--github-repo" if i + 1 < args.len() => {
+                github_repo = args[i + 1].clone();
+                i += 2;
+            }
+            "--verify-remote-release" => {
+                verify_remote = true;
+                i += 1;
+            }
+            "--asset-url" if i + 1 < args.len() => {
+                extra_urls.push(args[i + 1].clone());
+                verify_remote = true;
+                i += 2;
+            }
+            "--run-canaries" => {
+                run_canaries = true;
+                i += 1;
+            }
+            "--sdk-root" if i + 1 < args.len() => {
+                sdk_root = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                emit_json_error(&format!("release-gate: unknown option {other:?}"));
+                return 2;
+            }
+        }
+    }
+
+    let cfg = apple_cross_core::release_gate::ReleaseGateConfig {
+        repo_root,
+        target_tag,
+        floating_tag,
+        github_repo,
+        verify_remote_release: verify_remote,
+        extra_asset_urls: extra_urls,
+        run_canaries,
+        sdk_root,
+        promote_floating: promote,
+        dry_run,
+    };
+    let rep = apple_cross_core::release_gate::run_release_gate(&cfg);
+    println!("{}", serde_json::to_string(&rep).unwrap());
+    if rep.ok { 0 } else { 1 }
+}
+
+fn cmd_linker_probe(args: &[String]) -> i32 {
+    let mut root_opt: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" | "--wasi-root" if i + 1 < args.len() => {
+                root_opt = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let rep = apple_cross_core::linker_matrix::run_linker_probe(root_opt.as_deref());
+    println!("{}", serde_json::to_string(&rep).unwrap());
+    0
+}
+
+fn dispatch_subcommand_once(sub: &str, rest: &[String], exe_dir: &Path) -> i32 {
+    match sub {
+        "synth-sdks" => cmd_synth_sdks(rest),
+        "driver" => {
+            configure_threads(None);
+            cmd_driver(rest, exe_dir)
+        }
+        "macho-align" => {
+            configure_threads(None);
+            cmd_macho_align(rest)
+        }
+        "macho-verify" => {
+            configure_threads(None);
+            cmd_macho_verify(rest)
+        }
+        "udzo-compress" => cmd_udzo_compress(rest),
+        "cache-gc" => {
+            configure_threads(None);
+            cmd_cache_gc(rest)
+        }
+        "entitlements-sanitize" => cmd_entitlements_sanitize(rest),
+        "certs-inspect" => cmd_certs_inspect(rest),
+        "fetch-clt-range" => cmd_fetch_clt_range(rest),
+        "doctor" => cmd_doctor(rest),
+        "framework-symlinks" => cmd_framework_symlinks(rest),
+        "zip-pack" => {
+            configure_threads(None);
+            cmd_zip_pack(rest)
+        }
+        "codesign" | "codesign-adhoc" => cmd_codesign_adhoc(rest),
+        "asc-jwt" => cmd_asc_jwt(rest),
+        "plan-pch" => cmd_plan_pch(rest),
+        "dmg-pack" => cmd_dmg_pack(rest),
+        "bundle-pipeline" => cmd_bundle_pipeline(rest),
+        "gpu-probe" => cmd_gpu_probe(rest),
+        "gpu-bench" => cmd_gpu_bench(rest),
+        "gpu-compile" => cmd_gpu_compile(rest),
+        "gpu-mega-compile" => cmd_gpu_mega_compile(rest),
+        "gpu-swift-scan" => cmd_gpu_swift_scan(rest),
+        "gpu-hybrid-compile" => cmd_gpu_hybrid_compile(rest),
+        "gpu-prelink" => cmd_gpu_prelink(rest),
+        "gpu-direct-link" => cmd_gpu_direct_link(rest),
+        "gpu-build-project" => cmd_gpu_build_project(rest),
+        "gpu-daemon" => gpu_daemon::cmd_gpu_daemon(rest),
+        "sdk-symtab" => cmd_sdk_symtab(rest),
+        "lsp-bsp" => cmd_lsp_bsp(rest),
+        "shader-compile" => cmd_shader_compile(rest),
+        "shader-matrix" => cmd_shader_matrix(rest),
+        "icon-gen" => cmd_icon_gen(rest),
+        "car-compile" => cmd_car_compile(rest),
+        "pkg-pack" => cmd_pkg_pack(rest),
+        "xcframework-pack" => cmd_xcframework_pack(rest),
+        "verify-artifact" => cmd_verify_artifact(rest),
+        "build-lean" => cmd_build_lean(rest),
+        "build-lean-rust" => cmd_build_lean_rust(rest),
+        "lipo-create" => cmd_lipo_create(rest),
+        "pbxproj-parse" => cmd_pbxproj_parse(rest),
+        "ib-compile" => cmd_ib_compile(rest),
+        "flutter-codec" => cmd_flutter_codec(rest),
+        "rn-prep" => cmd_rn_prep(rest),
+        "package-app" => cmd_package_app(rest),
+        "linker-probe" => cmd_linker_probe(rest),
+        "batch" => cmd_batch(rest, exe_dir),
+        "runner-probe" => cmd_runner_probe(rest),
+        "release-gate" => cmd_release_gate(rest),
+        "mobile-bridge" => apple_cross_core::mobile_bridge::cmd_mobile_bridge(rest),
+        "polyglot-build" => apple_cross_core::polyglot_builders::cmd_polyglot_build(rest),
+        "formal-verify" => cmd_formal_verify(rest),
+        "worker-node" => apple_cross_core::worker_mesh::cmd_worker_node(rest),
+        "xpu-cc" => cmd_xpu_cc(rest),
+        "rust-gpu-cc" => apple_cross_core::rust_gpu_cc::cmd_rust_gpu_cc(rest),
+        other => {
+            emit_json_error(&format!("Unknown subcommand: {other}"));
+            2
+        }
+    }
+}
+
+fn cmd_formal_verify(args: &[String]) -> i32 {
+    let mut lean_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lean-spec" if i + 1 < args.len() => {
+                lean_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    if lean_path.is_none() {
+        let cand = PathBuf::from("formal/VerifiedBackend.lean");
+        if cand.is_file() {
+            lean_path = Some(cand);
+        }
+    }
+    let rep = apple_cross_core::verified_isa::run_formal_verification_suite(lean_path.as_deref());
+    println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+    if rep.ok { 0 } else { 1 }
+}
+
+fn cmd_xpu_cc(args: &[String]) -> i32 {
+    let mut emit_onnx: Option<PathBuf> = None;
+    let mut emit_hvx: Option<PathBuf> = None;
+    let mut emit_pallas: Option<PathBuf> = None;
+    let mut emit_ascendc: Option<PathBuf> = None;
+    let mut tile_len: usize = 16;
+    let mut corpus_bytes: usize = 262_144;
+    let mut probe_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--probe" => {
+                probe_only = true;
+                i += 1;
+            }
+            "--emit-onnx" if i + 1 < args.len() => {
+                emit_onnx = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--emit-hvx" if i + 1 < args.len() => {
+                emit_hvx = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--emit-pallas" if i + 1 < args.len() => {
+                emit_pallas = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--emit-ascendc" | "--emit-ascend" if i + 1 < args.len() => {
+                emit_ascendc = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--tile-len" if i + 1 < args.len() => {
+                tile_len = args[i + 1].parse().unwrap_or(16);
+                i += 2;
+            }
+            "--corpus-bytes" if i + 1 < args.len() => {
+                corpus_bytes = args[i + 1].parse().unwrap_or(262_144);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if probe_only {
+        let rep = apple_cross_core::xpu_cc::probe_xpu_accelerators();
+        println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+        return 0;
+    }
+
+    if let Some(ref op) = emit_onnx {
+        match apple_cross_core::xpu_cc::emit_npu_dfa_onnx_model(tile_len) {
+            Ok(bytes) => {
+                if let Some(p) = op.parent() {
+                    if !p.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                }
+                if let Err(e) = std::fs::write(op, &bytes) {
+                    emit_json_error(&format!("Failed writing ONNX model {}: {e}", op.display()));
+                    return 1;
+                }
+            }
+            Err(e) => {
+                emit_json_error(&e);
+                return 2;
+            }
+        }
+    }
+    if let Some(ref hp) = emit_hvx {
+        if let Some(p) = hp.parent() {
+            if !p.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(p);
+            }
+        }
+        if let Err(e) = std::fs::write(hp, apple_cross_core::xpu_cc::emit_hexagon_hvx_vlut32_kernel_c()) {
+            emit_json_error(&format!("Failed writing Hexagon HVX kernel {}: {e}", hp.display()));
+            return 1;
+        }
+    }
+    if let Some(ref pp) = emit_pallas {
+        if let Some(p) = pp.parent() {
+            if !p.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(p);
+            }
+        }
+        if let Err(e) = std::fs::write(pp, apple_cross_core::xpu_cc::emit_tpu_pallas_dfa_kernel_py()) {
+            emit_json_error(&format!("Failed writing TPU Pallas kernel {}: {e}", pp.display()));
+            return 1;
+        }
+    }
+    if let Some(ref ap) = emit_ascendc {
+        if let Some(p) = ap.parent() {
+            if !p.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(p);
+            }
+        }
+        if let Err(e) = std::fs::write(ap, apple_cross_core::xpu_cc::emit_ascend_c_aicore_dfa_kernel_cpp()) {
+            emit_json_error(&format!("Failed writing Huawei AscendC kernel {}: {e}", ap.display()));
+            return 1;
+        }
+    }
+
+    let rep = apple_cross_core::xpu_cc::run_xpu_benchmark_and_self_check(corpus_bytes);
+    println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+    if rep.ok { 0 } else { 1 }
+}
+
+/// Executes N `apple-cross-core` subcommands inside a SINGLE process / SINGLE WASI VM instantiation!
+fn cmd_batch(args: &[String], exe_dir: &Path) -> i32 {
+    let t0 = std::time::Instant::now();
+    let mut spec_json = String::new();
+    let mut stop_on_error = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" | "-f" if i + 1 < args.len() => {
+                match std::fs::read_to_string(&args[i + 1]) {
+                    Ok(s) => spec_json = s,
+                    Err(e) => {
+                        emit_json_error(&format!("batch: failed reading {}: {e}", args[i + 1]));
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--inline" | "-j" if i + 1 < args.len() => {
+                spec_json = args[i + 1].clone();
+                i += 2;
+            }
+            "--keep-going" => {
+                stop_on_error = false;
+                i += 1;
+            }
+            other => {
+                emit_json_error(&format!("batch: unknown flag {other:?}"));
+                return 2;
+            }
+        }
+    }
+    let cmds: Vec<Vec<String>> = match serde_json::from_str(&spec_json) {
+        Ok(v) => v,
+        Err(e) => {
+            emit_json_error(&format!("batch: expected JSON array of command arrays: {e}"));
+            return 2;
+        }
+    };
+    let mut codes = Vec::with_capacity(cmds.len());
+    let mut step_ms = Vec::with_capacity(cmds.len());
+    let mut final_rc = 0;
+    for argv in &cmds {
+        if argv.is_empty() {
+            continue;
+        }
+        let ts = std::time::Instant::now();
+        #[cfg(target_os = "wasi")]
+        let norm_argv: Vec<String> = argv.iter().map(|s| normalize_wasi_host_arg(s)).collect();
+        #[cfg(target_os = "wasi")]
+        let rc = dispatch_subcommand_once(&norm_argv[0], &norm_argv[1..], exe_dir);
+        #[cfg(not(target_os = "wasi"))]
+        let rc = dispatch_subcommand_once(&argv[0], &argv[1..], exe_dir);
+        step_ms.push((ts.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0);
+        codes.push(rc);
+        if rc != 0 {
+            if final_rc == 0 {
+                final_rc = rc;
+            }
+            if stop_on_error {
+                break;
+            }
+        }
+    }
+    let summary = json!({
+        "ok": final_rc == 0,
+        "commands_executed": codes.len(),
+        "exit_codes": codes,
+        "step_elapsed_ms": step_ms,
+        "total_elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0,
+    });
+    println!("{summary}");
+    final_rc
+}
+
 fn main() -> ExitCode {
-    let raw_args: Vec<String> = env::args().collect();
+    #[cfg(target_os = "wasi")]
+    if let Ok(pwd) = env::var("PWD") {
+        let norm_pwd = normalize_wasi_host_arg(pwd.trim());
+        if !norm_pwd.is_empty() {
+            let _ = env::set_current_dir(&norm_pwd);
+        }
+    }
+    let raw_args: Vec<String> = {
+        #[cfg(target_os = "wasi")]
+        {
+            env::args().map(|a| normalize_wasi_host_arg(&a)).collect()
+        }
+        #[cfg(not(target_os = "wasi"))]
+        {
+            env::args().collect()
+        }
+    };
     let argv0 = raw_args
         .first()
         .map(|s| s.as_str())
@@ -2711,7 +4719,7 @@ fn main() -> ExitCode {
 
     if raw_args.len() < 2 {
         emit_json_error(
-            "Missing subcommand (expected version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, cache-gc, entitlements-sanitize, certs-inspect, fetch-clt-range, doctor, framework-symlinks, zip-pack, codesign, codesign-adhoc, asc-jwt, plan-pch, dmg-pack, bundle-pipeline, gpu-probe, gpu-bench, gpu-compile, gpu-mega-compile, gpu-swift-scan, gpu-hybrid-compile, shader-compile, or shader-matrix)",
+            "Missing subcommand (expected version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, cache-gc, entitlements-sanitize, certs-inspect, fetch-clt-range, doctor, framework-symlinks, zip-pack, codesign, codesign-adhoc, asc-jwt, plan-pch, dmg-pack, bundle-pipeline, gpu-probe, gpu-bench, gpu-compile, gpu-mega-compile, gpu-swift-scan, gpu-hybrid-compile, gpu-prelink, gpu-direct-link, gpu-build-project, gpu-daemon, sdk-symtab, lsp-bsp, shader-compile, shader-matrix, linker-probe, or batch)",
         );
         return ExitCode::from(2);
     }
@@ -2751,10 +4759,36 @@ fn main() -> ExitCode {
                     "gpu-swift-scan",
                     "gpu-hybrid-compile",
                     "gpu-prelink",
+                    "gpu-direct-link",
                     "gpu-build-project",
                     "gpu-daemon",
+                    "sdk-symtab",
+                    "lsp-bsp",
                     "shader-compile",
-                    "shader-matrix"
+                    "shader-matrix",
+                    "icon-gen",
+                    "car-compile",
+                    "pkg-pack",
+                    "xcframework-pack",
+                    "verify-artifact",
+                    "build-lean",
+                    "lipo-create",
+                    "pbxproj-parse",
+                    "ib-compile",
+                    "flutter-codec",
+                    "rn-prep",
+                    "package-app",
+                    "build-lean-rust",
+                    "linker-probe",
+                    "batch",
+                    "runner-probe",
+                    "release-gate",
+                    "mobile-bridge",
+                    "polyglot-build",
+                    "formal-verify",
+                    "worker-node",
+                    "xpu-cc",
+                    "rust-gpu-cc",
                 ]
             });
             println!("{info}");
@@ -2763,60 +4797,25 @@ fn main() -> ExitCode {
         "--help" | "-h" | "help" => {
             println!(
                 "apple-cross-core {ENGINE_VERSION} (schema={SYNTHESIS_SCHEMA_VERSION})\n\
-                 Subcommands: version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, cache-gc, entitlements-sanitize, certs-inspect, fetch-clt-range, doctor, framework-symlinks, zip-pack, codesign, codesign-adhoc, asc-jwt, plan-pch, dmg-pack, bundle-pipeline, gpu-probe, gpu-bench, gpu-compile, gpu-mega-compile, gpu-swift-scan, gpu-hybrid-compile, shader-compile, shader-matrix"
+                 Subcommands (55): version, synth-sdks, driver, macho-align, macho-verify, udzo-compress, cache-gc, entitlements-sanitize, certs-inspect, fetch-clt-range, doctor, framework-symlinks, zip-pack, codesign, codesign-adhoc, asc-jwt, plan-pch, dmg-pack, bundle-pipeline, gpu-probe, gpu-bench, gpu-compile, gpu-mega-compile, gpu-swift-scan, gpu-hybrid-compile, gpu-prelink, gpu-direct-link, gpu-build-project, gpu-daemon, sdk-symtab, lsp-bsp, shader-compile, shader-matrix, icon-gen, car-compile, pkg-pack, xcframework-pack, verify-artifact, build-lean, lipo-create, pbxproj-parse, ib-compile, flutter-codec, rn-prep, package-app, build-lean-rust, linker-probe, batch, runner-probe, release-gate, mobile-bridge, polyglot-build, formal-verify, worker-node, xpu-cc, rust-gpu-cc"
             );
             0
         }
-        "synth-sdks" => cmd_synth_sdks(rest),
-        "driver" => {
-            configure_threads(None);
-            cmd_driver(rest, &exe_dir)
-        }
-        "macho-align" => {
-            configure_threads(None);
-            cmd_macho_align(rest)
-        }
-        "macho-verify" => {
-            configure_threads(None);
-            cmd_macho_verify(rest)
-        }
-        "udzo-compress" => cmd_udzo_compress(rest),
-        "cache-gc" => {
-            configure_threads(None);
-            cmd_cache_gc(rest)
-        }
-        "entitlements-sanitize" => cmd_entitlements_sanitize(rest),
-        "certs-inspect" => cmd_certs_inspect(rest),
-        "fetch-clt-range" => cmd_fetch_clt_range(rest),
-        "doctor" => cmd_doctor(rest),
-        "framework-symlinks" => cmd_framework_symlinks(rest),
-        "zip-pack" => {
-            configure_threads(None);
-            cmd_zip_pack(rest)
-        }
-        "codesign" | "codesign-adhoc" => cmd_codesign_adhoc(rest),
-        "asc-jwt" => cmd_asc_jwt(rest),
-        "plan-pch" => cmd_plan_pch(rest),
-        "dmg-pack" => cmd_dmg_pack(rest),
-        "bundle-pipeline" => cmd_bundle_pipeline(rest),
-        "gpu-probe" => cmd_gpu_probe(rest),
-        "gpu-bench" => cmd_gpu_bench(rest),
-        "gpu-compile" => cmd_gpu_compile(rest),
-        "gpu-mega-compile" => cmd_gpu_mega_compile(rest),
-        "gpu-swift-scan" => cmd_gpu_swift_scan(rest),
-        "gpu-hybrid-compile" => cmd_gpu_hybrid_compile(rest),
-        "gpu-prelink" => cmd_gpu_prelink(rest),
-        "gpu-build-project" => cmd_gpu_build_project(rest),
-        "gpu-daemon" => gpu_daemon::cmd_gpu_daemon(rest),
-        "shader-compile" => cmd_shader_compile(rest),
-        "shader-matrix" => cmd_shader_matrix(rest),
-        other => {
-            emit_json_error(&format!("Unknown subcommand: {other}"));
-            2
-        }
+        other => dispatch_subcommand_once(other, rest, &exe_dir),
     };
 
     exit_with_code(rc)
+}
+
+#[cfg(target_os = "wasi")]
+fn normalize_wasi_host_arg(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == 0x5C || bytes[2] == b'/') {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest: String = raw[2..].chars().map(|c| if c == '\\' { '/' } else { c }).collect();
+        return format!("/{drive}{rest}");
+    }
+    raw.to_string()
 }
 
 #[cfg(test)]

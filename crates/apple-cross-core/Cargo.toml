@@ -17,7 +17,7 @@ resolver = "3"
 
 [package]
 name = "apple-cross-core"
-version = "2.1.0"
+version = "3.0.1"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"

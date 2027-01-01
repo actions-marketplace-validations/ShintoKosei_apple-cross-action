@@ -1,6 +1,6 @@
 name: "Build Flutter iOS App to Signed .ipa (Zero-Mac)"
 author: "ShintoKosei"
-description: "Compile Flutter iOS apps (Release/Profile AOT or Debug JIT, SwiftPM/podspec/Cargokit) to signed .ipa without macOS."
+description: "Compile Flutter iOS apps (Release/Profile AOT, Dart Native Assets hook/build.dart, iOS 26+ SwiftUI hybrid host, SwiftPM/podspec/Cargokit) to signed .ipa without macOS."
 
 inputs:
   project-dir:
@@ -119,6 +119,14 @@ inputs:
     description: "Run deep verify_artifacts audit after packaging."
     required: false
     default: "true"
+  enable-native-assets:
+    description: "Auto-discover and run Dart Native Assets hook/build.dart (code_assets), wrap CodeAssets into Frameworks/<name>.framework, and generate NativeAssetsManifest.json."
+    required: false
+    default: "true"
+  auto-build-gen-snapshot:
+    description: "Build Linux-hosted iOS ARM64 gen_snapshot from Dart SDK source on cache/release miss ('auto', 'true', or 'false')."
+    required: false
+    default: "auto"
 
 outputs:
   ipa-path:
@@ -135,6 +143,8 @@ outputs:
     description: "Path to the compiled App.framework directory."
   plugins-count:
     description: "Number of discovered iOS native plugins (SwiftPM, podspec, Cargokit)."
+  native-assets-count:
+    description: "Number of compiled Dart Native Assets (hook/build.dart CodeAssets) embedded into the IPA."
 
 runs:
   using: "node24"

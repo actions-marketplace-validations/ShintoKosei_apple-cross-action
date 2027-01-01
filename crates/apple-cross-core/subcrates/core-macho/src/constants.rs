@@ -2,7 +2,7 @@
 //! Shared Apple platform specifications, F25 macOS-only framework lists,
 //! and clean-room compatibility stubs.
 
-pub const ENGINE_VERSION: &str = "2.1.0";
+pub const ENGINE_VERSION: &str = "3.0.1";
 pub const SYNTHESIS_SCHEMA_VERSION: u32 = 40;
 pub const SYNTH_MARKER_NAME: &str = ".macos-cross-ios-synth-v1";
 
@@ -114,6 +114,204 @@ pub fn safe_process_id() -> u32 {
     {
         std::process::id()
     }
+}
+
+/// Return a writable temporary directory without calling `std::env::temp_dir()` on `wasm32-wasip1`
+/// (where Rust stdlib panics with `not supported by WASI yet`).
+pub fn safe_temp_dir() -> std::path::PathBuf {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(val) = std::env::var("APPLE_CROSS_WASI_TMPDIR") {
+            let tr = val.trim();
+            if !tr.is_empty() {
+                candidates.push(std::path::PathBuf::from(tr));
+            }
+        }
+        if let Ok(pwd) = std::env::var("PWD") {
+            let tr = pwd.trim();
+            if !tr.is_empty() {
+                candidates.push(std::path::PathBuf::from(tr).join(".apple-cross-wasi-tmp"));
+            }
+        }
+        candidates.push(std::path::PathBuf::from(".apple-cross-wasi-tmp"));
+        candidates.push(std::path::PathBuf::from("/tmp/.apple-cross-wasi-tmp"));
+        if let Ok(td) = std::env::var("TMPDIR") {
+            let tr = td.trim();
+            if tr.starts_with('/') {
+                candidates.push(std::path::PathBuf::from(tr).join(".apple-cross-wasi-tmp"));
+            }
+        }
+        for cand in candidates {
+            if cand.is_dir() || std::fs::create_dir_all(&cand).is_ok() {
+                let probe = cand.join(".wasi_write_probe");
+                if std::fs::write(&probe, b"ok").is_ok() {
+                    let _ = std::fs::remove_file(&probe);
+                    return cand;
+                }
+            }
+        }
+        std::path::PathBuf::from(".")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::temp_dir()
+    }
+}
+
+/// Best-effort cleanup of the WASI fallback `.apple-cross-wasi-tmp` directory when empty.
+pub fn cleanup_wasi_temp_dir_if_empty() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut candidates: Vec<std::path::PathBuf> = vec![
+            std::path::PathBuf::from(".apple-cross-wasi-tmp"),
+            std::path::PathBuf::from("/tmp/.apple-cross-wasi-tmp"),
+        ];
+        if let Ok(val) = std::env::var("APPLE_CROSS_WASI_TMPDIR") {
+            let tr = val.trim();
+            if !tr.is_empty() {
+                candidates.push(std::path::PathBuf::from(tr));
+            }
+        }
+        if let Ok(pwd) = std::env::var("PWD") {
+            let tr = pwd.trim();
+            if !tr.is_empty() {
+                candidates.push(std::path::PathBuf::from(tr).join(".apple-cross-wasi-tmp"));
+            }
+        }
+        for c in candidates {
+            if c.is_dir() {
+                let _ = std::fs::remove_dir(&c);
+            }
+        }
+    }
+}
+
+/// Metadata-backed directory entry returned by [`safe_walk_dir`].
+///
+/// Unlike `walkdir::WalkDir` on `wasm32-wasip1` under Windows `node:wasi` (`uvwasi`), which relies
+/// on `fd_readdir` `d_type` (where Windows `uv_fs_scandir` reports `DT_UNKNOWN == 0`, causing
+/// `DirEntry::file_type().is_dir()` and `.is_file()` to both evaluate to `false` and abort recursion!),
+/// [`safe_walk_dir`] inspects explicit `symlink_metadata` / `metadata` (`path_filestat_get`) at every node.
+pub struct SafeWalkEntry {
+    pub path: std::path::PathBuf,
+    pub metadata: std::fs::Metadata,
+    pub depth: usize,
+    pub is_symlink: bool,
+}
+
+impl SafeWalkEntry {
+    #[inline]
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    #[inline]
+    pub fn into_path(self) -> std::path::PathBuf {
+        self.path
+    }
+
+    #[inline]
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    #[inline]
+    pub fn path_is_symlink(&self) -> bool {
+        self.is_symlink
+    }
+
+    #[inline]
+    pub fn file_type(&self) -> std::fs::FileType {
+        self.metadata.file_type()
+    }
+
+    #[inline]
+    pub fn file_name(&self) -> &std::ffi::OsStr {
+        self.path
+            .file_name()
+            .unwrap_or_else(|| self.path.as_os_str())
+    }
+
+    #[inline]
+    pub fn is_dir(&self) -> bool {
+        self.metadata.is_dir()
+    }
+
+    #[inline]
+    pub fn is_file(&self) -> bool {
+        self.metadata.is_file()
+    }
+
+    #[inline]
+    pub fn file_name_str(&self) -> Option<&str> {
+        self.path.file_name().and_then(|s| s.to_str())
+    }
+}
+
+/// Deterministic, WASI-safe recursive directory traversal immune to `DT_UNKNOWN` `readdir` entries.
+pub fn safe_walk_dir(root: &std::path::Path, follow_links: bool) -> Vec<SafeWalkEntry> {
+    safe_walk_dir_filtered(root, follow_links, |_| true)
+}
+
+/// Deterministic, WASI-safe recursive directory traversal with a directory-descent filter predicate.
+pub fn safe_walk_dir_filtered<F>(
+    root: &std::path::Path,
+    follow_links: bool,
+    mut allow_dir: F,
+) -> Vec<SafeWalkEntry>
+where
+    F: FnMut(&SafeWalkEntry) -> bool,
+{
+    fn rec<F2>(
+        cur: &std::path::Path,
+        depth: usize,
+        follow_links: bool,
+        allow_dir: &mut F2,
+        out: &mut Vec<SafeWalkEntry>,
+    ) where
+        F2: FnMut(&SafeWalkEntry) -> bool,
+    {
+        if depth > MAX_SYMLINK_RESOLVE_DEPTH + 24 {
+            return;
+        }
+        let Ok(sym_md) = std::fs::symlink_metadata(cur) else {
+            return;
+        };
+        let is_sym = sym_md.file_type().is_symlink();
+        let eff_md = if is_sym && follow_links {
+            match std::fs::metadata(cur) {
+                Ok(m) => m,
+                Err(_) => sym_md,
+            }
+        } else {
+            sym_md
+        };
+        let entry = SafeWalkEntry {
+            path: cur.to_path_buf(),
+            metadata: eff_md,
+            depth,
+            is_symlink: is_sym,
+        };
+        let descend = entry.is_dir() && (!is_sym || follow_links) && allow_dir(&entry);
+        out.push(entry);
+        if !descend {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(cur) else {
+            return;
+        };
+        let mut children: Vec<std::path::PathBuf> =
+            rd.filter_map(|e| e.ok().map(|d| d.path())).collect();
+        children.sort();
+        for child in children {
+            rec(&child, depth + 1, follow_links, allow_dir, out);
+        }
+    }
+
+    let mut out = Vec::new();
+    rec(root, 0, follow_links, &mut allow_dir, &mut out);
+    out
 }
 
 /// Maximum number of symbolic links followed while resolving a single path
@@ -3023,21 +3221,24 @@ mod tests {
         symlink("loop_a.tbd", &loop_b).unwrap();
         symlink("loop_self.tbd", &loop_self).unwrap();
 
+        let sdk_real = resolve_path_lexically(&sdk, None).unwrap();
+        let outside_real = resolve_path_lexically(&outside, None).unwrap();
+
         // 5. Boundary escape symlinks (relative & absolute)
         let esc_rel = usr_lib.join("escape_rel.tbd");
         symlink("../../../outside_secret.txt", &esc_rel).unwrap();
         let esc_abs = usr_lib.join("escape_abs.tbd");
-        symlink(&outside, &esc_abs).unwrap();
+        symlink(&outside_real, &esc_abs).unwrap();
 
         // 6. Broken symlink
         let broken = usr_lib.join("broken.tbd");
         symlink("does_not_exist.tbd", &broken).unwrap();
 
-        // 7. Internal absolute symlink staying inside boundary
+        // 7. Internal absolute symlink staying inside boundary (use resolved
+        // `sdk_real` so macOS `/var` -> `/private/var` symlinked temp dirs stay
+        // lexically inside the boundary root).
         let int_abs = usr_lib.join("internal_abs.tbd");
-        symlink(&sys_b, &int_abs).unwrap();
-
-        let sdk_real = resolve_path_lexically(&sdk, None).unwrap();
+        symlink(sdk_real.join("usr/lib/libSystem.B.tbd"), &int_abs).unwrap();
         assert_eq!(
             resolve_path_lexically(&sdk_real.join("usr/lib/libSystem.tbd"), Some(&sdk_real))
                 .unwrap(),

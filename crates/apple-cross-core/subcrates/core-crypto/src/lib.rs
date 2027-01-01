@@ -7,3 +7,4 @@ pub mod asc_jwt;
 pub mod certs;
 pub mod codesign;
 pub mod entitlements;
+use walkdir as _;

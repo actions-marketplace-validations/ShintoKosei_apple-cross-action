@@ -638,6 +638,31 @@ pub fn run_entitlements_sanitize(
                     ("com.apple.developer.team-identifier", _, PlistVal::String(tid)) => {
                         PlistVal::String(tid.clone())
                     }
+                    // Profile-owned scalar environment flags: concrete profile value overrides local debug value
+                    // (e.g., `aps-environment`: app's `development` -> profile's `production` for TestFlight/App Store).
+                    (
+                        "aps-environment"
+                        | "com.apple.developer.aps-environment"
+                        | "get-task-allow"
+                        | "beta-reports-active",
+                        _,
+                        PlistVal::String(p_str),
+                    ) if p_str != "*" => PlistVal::String(p_str.clone()),
+                    (
+                        "get-task-allow" | "beta-reports-active",
+                        _,
+                        PlistVal::Bool(p_bool),
+                    ) => PlistVal::Bool(*p_bool),
+                    // Wildcard `<string>*</string>` grant in profile for array-valued app capabilities
+                    // (e.g. `com.apple.developer.associated-domains`): keep app's concrete domains, never sign literal `*`!
+                    (_, PlistVal::Array(req_items), PlistVal::String(pat)) if pat == "*" => {
+                        let kept: Vec<PlistVal> = req_items
+                            .iter()
+                            .filter(|it| it.as_str() != Some("*"))
+                            .cloned()
+                            .collect();
+                        PlistVal::Array(kept)
+                    }
                     (_, PlistVal::Array(req_items), PlistVal::Array(wl_items)) => {
                         let pats: Vec<String> = wl_items
                             .iter()
@@ -647,7 +672,9 @@ pub fn run_entitlements_sanitize(
                         let mut seen = HashSet::new();
                         for it in req_items {
                             if let PlistVal::String(s) = it {
-                                if pats.iter().any(|p| matches_profile_pattern(p, s))
+                                // Never sign a bare `*` literal into capability arrays (`associated-domains`, `applesignin`)
+                                if s != "*"
+                                    && pats.iter().any(|p| matches_profile_pattern(p, s))
                                     && seen.insert(s.clone())
                                 {
                                     kept.push(PlistVal::String(s.clone()));
@@ -657,6 +684,9 @@ pub fn run_entitlements_sanitize(
                             }
                         }
                         PlistVal::Array(kept)
+                    }
+                    (_, PlistVal::String(s), PlistVal::String(pat)) if pat != "*" && s == "*" => {
+                        PlistVal::String(pat.clone())
                     }
                     _ => expanded,
                 };
@@ -691,6 +721,15 @@ pub fn run_entitlements_sanitize(
                         "com.apple.developer.team-identifier".to_string(),
                         PlistVal::String(effective_team_id.clone()),
                     );
+                }
+            }
+            for mandatory_bool_key in ["get-task-allow", "beta-reports-active"] {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    retained_map.entry(mandatory_bool_key.to_string())
+                {
+                    if let Some(v @ PlistVal::Bool(_)) = wl.get(mandatory_bool_key) {
+                        e.insert(v.clone());
+                    }
                 }
             }
         }
@@ -912,6 +951,80 @@ mod tests {
         assert!(out_txt.contains("ABCD123456.io.element.elementx"));
         assert!(!out_txt.contains("group.unauthorized.other"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn profile_mode_wildcard_and_aps_environment_override() {
+        let tmp = make_tmp("wildcard_merge");
+        let in_p = tmp.join("App.entitlements");
+        let prof_p = tmp.join("embedded.mobileprovision");
+        let out_p = tmp.join("merged.entitlements");
+
+        fs::write(
+            &in_p,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>aps-environment</key><string>development</string>
+  <key>com.apple.developer.associated-domains</key>
+  <array>
+    <string>applinks:auth.8526.nl</string>
+    <string>*</string>
+  </array>
+  <key>get-task-allow</key><true/>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        // Fake CMS wrapper containing embedded XML plist with `aps-environment=production`, `get-task-allow=false`, and wildcard `*` associated-domains
+        let mut cms = b"\x30\x82\x01\x00CMS_HEADER".to_vec();
+        cms.extend_from_slice(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>ApplicationIdentifierPrefix</key><array><string>ABCDE12345</string></array>
+  <key>Entitlements</key><dict>
+    <key>application-identifier</key><string>ABCDE12345.*</string>
+    <key>com.apple.developer.team-identifier</key><string>ABCDE12345</string>
+    <key>aps-environment</key><string>production</string>
+    <key>com.apple.developer.associated-domains</key><string>*</string>
+    <key>get-task-allow</key><false/>
+  </dict>
+</dict></plist>"#,
+        );
+        cms.extend_from_slice(b"CMS_TRAILER");
+        fs::write(&prof_p, &cms).unwrap();
+
+        let rep = run_entitlements_sanitize(&EntitlementsSanitizeConfig {
+            input: in_p,
+            output: out_p.clone(),
+            mode: "profile".to_string(),
+            profile: Some(prof_p),
+            bundle_id: "nl.8526.demo".to_string(),
+            team_id: String::new(),
+            preserve_raw: false,
+        })
+        .unwrap();
+        assert!(rep.ok);
+        let merged_xml = fs::read_to_string(&out_p).unwrap();
+        let parsed = parse_xml_plist(&merged_xml).unwrap();
+        assert_eq!(
+            parsed.dict_get("application-identifier").and_then(|v| v.as_str()),
+            Some("ABCDE12345.nl.8526.demo")
+        );
+        // Profile concrete `production` & `false` override local `development` & `true`!
+        assert_eq!(
+            parsed.dict_get("aps-environment").and_then(|v| v.as_str()),
+            Some("production")
+        );
+        assert_eq!(parsed.dict_get("get-task-allow"), Some(&PlistVal::Bool(false)));
+        // Wildcard `*` in profile preserves concrete `applinks:auth.8526.nl` while stripping bare `*`!
+        assert_eq!(
+            parsed
+                .dict_get("com.apple.developer.associated-domains")
+                .map(PlistVal::as_array_strings),
+            Some(vec!["applinks:auth.8526.nl".to_string()])
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

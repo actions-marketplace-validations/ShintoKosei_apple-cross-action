@@ -331,7 +331,7 @@ def _relocate_install_name(raw_name: str, sysroot_dir: Path) -> str:
 
 def relocate_macho_install_names(sysroot_dir: Path) -> int:
     """Rewrite Homebrew placeholder install names in staged .dylib files via llvm-install-name-tool."""
-    tool = find_llvm_tool("llvm-install-name-tool")
+    tool = find_llvm_tool("llvm-install-name-tool") or shutil.which("install_name_tool")
     if not tool:
         return 0
 

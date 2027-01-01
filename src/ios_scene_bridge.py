@@ -93,6 +93,7 @@ IOS_SCENE_BRIDGE_OBJC_SRC = r"""#import <Foundation/Foundation.h>
 @interface __AppleCrossSceneBridgeDelegate : UIResponder <UIWindowSceneDelegate>
 @property (strong, nonatomic) UIWindow *window;
 @property (weak, nonatomic) UIWindowScene *activeScene;
+- (void)_acsbClearFallbackFlag;
 @end
 
 static NSHashTable<UIWindow *> *gAcsbTrackedWindows = nil;
@@ -100,6 +101,7 @@ static __weak UIWindowScene *gAcsbActiveScene = nil;
 static __weak __AppleCrossSceneBridgeDelegate *gAcsbActiveDelegate = nil;
 static __weak UIWindow *gAcsbFallbackWindow = nil;
 static BOOL gAcsbInAdopt = NO;
+static const char kAcsbDidNotifyActiveKey = 0;
 
 static BOOL _acsbIsInternalSystemWindow(UIWindow *win) {
     if (!win) {
@@ -142,12 +144,24 @@ static BOOL _acsbIsWinitManagedWindow(UIWindow *win) {
     return NO;
 }
 
+static BOOL _acsbIsGodotView(UIView *view) {
+    if (!view) {
+        return NO;
+    }
+    NSString *clsName = NSStringFromClass([view class]) ?: @"";
+    return [clsName containsString:@"GDTView"] ||
+           [clsName containsString:@"GodotView"] ||
+           [clsName containsString:@"GDTMetalView"] ||
+           [clsName containsString:@"GDTVulkanView"];
+}
+
 static BOOL _acsbIsMetalOrGameView(UIView *view) {
     if (!view) {
         return NO;
     }
     NSString *clsName = NSStringFromClass([view class]) ?: @"";
-    if ([clsName containsString:@"GDTView"] ||
+    if (_acsbIsGodotView(view) ||
+        [clsName containsString:@"GDTView"] ||
         [clsName containsString:@"GodotView"] ||
         [clsName containsString:@"MetalView"] ||
         [clsName containsString:@"WinitView"] ||
@@ -160,6 +174,73 @@ static BOOL _acsbIsMetalOrGameView(UIView *view) {
         return YES;
     }
     return NO;
+}
+
+static CGFloat _acsbEffectiveNativeScale(UIWindow *win) {
+    CGFloat scale = 0.0;
+    if (win && win.windowScene && win.windowScene.screen) {
+        scale = win.windowScene.screen.nativeScale;
+        if (scale <= 0.0) {
+            scale = win.windowScene.screen.scale;
+        }
+    }
+    if (scale <= 0.0 && gAcsbActiveScene && gAcsbActiveScene.screen) {
+        scale = gAcsbActiveScene.screen.nativeScale;
+        if (scale <= 0.0) {
+            scale = gAcsbActiveScene.screen.scale;
+        }
+    }
+    if (scale <= 0.0) {
+        scale = [UIScreen mainScreen].nativeScale;
+    }
+    return (scale > 0.0) ? scale : 2.0;
+}
+
+// F50: Synchronize CAMetalLayer contentsScale & drawableSize when DisplayServerIOS / Metal views
+// were instantiated before `UIWindowScene` attachment (when drawableSize defaulted to 0x0) and
+// unpause Godot's CADisplayLink (`startRendering` / `startAnimation`) if scene was already active.
+static void _acsbSyncMetalDrawableAndRenderLoop(UIView *view) {
+    if (!view || !view.window) {
+        return;
+    }
+    CGFloat scale = _acsbEffectiveNativeScale(view.window);
+    if (view.contentScaleFactor <= 0.0) {
+        view.contentScaleFactor = scale;
+    }
+    CALayer *layer = view.layer;
+    Class metalLayerCls = NSClassFromString(@"CAMetalLayer");
+    if (layer && metalLayerCls && [layer isKindOfClass:metalLayerCls]) {
+        if (layer.contentsScale <= 0.0) {
+            layer.contentsScale = scale;
+        } else {
+            scale = layer.contentsScale;
+        }
+        @try {
+            id rawDraw = [layer valueForKey:@"drawableSize"];
+            if ([rawDraw isKindOfClass:[NSValue class]]) {
+                CGSize curDraw = [(NSValue *)rawDraw CGSizeValue];
+                CGRect b = view.bounds;
+                if ((curDraw.width <= 1.0 || curDraw.height <= 1.0) &&
+                    b.size.width > 1.0 && b.size.height > 1.0) {
+                    CGSize targetDraw = CGSizeMake(b.size.width * scale, b.size.height * scale);
+                    [layer setValue:[NSValue valueWithCGSize:targetDraw] forKey:@"drawableSize"];
+                }
+            }
+        } @catch (__unused NSException *exc) {
+        }
+    }
+    if (_acsbIsGodotView(view)) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        SEL startRenderSel = NSSelectorFromString(@"startRendering");
+        SEL startAnimSel = NSSelectorFromString(@"startAnimation");
+        if ([view respondsToSelector:startRenderSel]) {
+            [view performSelector:startRenderSel];
+        } else if ([view respondsToSelector:startAnimSel]) {
+            [view performSelector:startAnimSel];
+        }
+#pragma clang diagnostic pop
+    }
 }
 
 static BOOL _acsbIsFullBleedCandidateView(UIView *sub) {
@@ -185,8 +266,8 @@ static BOOL _acsbIsFullBleedCandidateView(UIView *sub) {
     return NO;
 }
 
-static void _acsbSyncFullBleedSubviews(UIView *rootView) {
-    if (!rootView || !rootView.window) {
+static void _acsbSyncFullBleedSubviewsDepth(UIView *rootView, int depth) {
+    if (!rootView || !rootView.window || depth > 3) {
         return;
     }
     if (_acsbIsWinitManagedView(rootView)) {
@@ -201,13 +282,24 @@ static void _acsbSyncFullBleedSubviews(UIView *rootView) {
     if (_acsbIsMetalOrGameView(rootView)) {
         rootView.userInteractionEnabled = YES;
         rootView.multipleTouchEnabled = YES;
+        [rootView setNeedsLayout];
+        if (rootView.window != nil) {
+            [rootView layoutIfNeeded];
+        }
         if (rootView.layer) {
             rootView.layer.frame = bounds;
         }
+        _acsbSyncMetalDrawableAndRenderLoop(rootView);
     }
     NSArray<UIView *> *subviews = [rootView.subviews copy];
     for (UIView *sub in subviews) {
-        if (_acsbIsWinitManagedView(sub) || !_acsbIsFullBleedCandidateView(sub)) {
+        if (_acsbIsWinitManagedView(sub)) {
+            continue;
+        }
+        if (!_acsbIsFullBleedCandidateView(sub)) {
+            if (depth < 2 && sub.subviews.count > 0) {
+                _acsbSyncFullBleedSubviewsDepth(sub, depth + 1);
+            }
             continue;
         }
         sub.autoresizingMask = (UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight);
@@ -228,18 +320,57 @@ static void _acsbSyncFullBleedSubviews(UIView *rootView) {
                 }
             }
         }
+        [sub setNeedsLayout];
+        if (sub.window != nil) {
+            [sub layoutIfNeeded];
+        }
         if (_acsbIsMetalOrGameView(sub)) {
             sub.userInteractionEnabled = YES;
             sub.multipleTouchEnabled = YES;
             if (sub.layer) {
                 sub.layer.frame = sub.bounds;
             }
+            _acsbSyncMetalDrawableAndRenderLoop(sub);
         }
-        [sub setNeedsLayout];
-        if (sub.window != nil) {
-            [sub layoutIfNeeded];
+        if (depth < 2 && sub.subviews.count > 0) {
+            _acsbSyncFullBleedSubviewsDepth(sub, depth + 1);
         }
     }
+}
+
+static void _acsbSyncFullBleedSubviews(UIView *rootView) {
+    if (!rootView || !rootView.window) {
+        return;
+    }
+    _acsbSyncFullBleedSubviewsDepth(rootView, 0);
+}
+
+static void _acsbNotifyActiveOnceIfForeground(UIWindow *win) {
+    if (!win || !gAcsbActiveScene) {
+        return;
+    }
+    if (gAcsbActiveScene.activationState != UISceneActivationStateForegroundActive) {
+        return;
+    }
+    if (objc_getAssociatedObject(win, &kAcsbDidNotifyActiveKey) != nil) {
+        return;
+    }
+    objc_setAssociatedObject(win, &kAcsbDidNotifyActiveKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIWindow *weakWin = win;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *strongWin = weakWin;
+        if (!strongWin || strongWin == gAcsbFallbackWindow) {
+            return;
+        }
+        if (strongWin.rootViewController && strongWin.rootViewController.isViewLoaded) {
+            _acsbSyncFullBleedSubviews(strongWin.rootViewController.view);
+        }
+        UIApplication *app = [UIApplication sharedApplication];
+        id<UIApplicationDelegate> appDel = app.delegate;
+        if (appDel && [appDel respondsToSelector:@selector(applicationDidBecomeActive:)]) {
+            [appDel applicationDidBecomeActive:app];
+        }
+    });
 }
 
 static void _acsbScheduleFullBleedSync(UIWindow *win) {
@@ -265,6 +396,21 @@ static void _acsbScheduleFullBleedSync(UIWindow *win) {
             }
         );
     }
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(750 * NSEC_PER_MSEC)),
+        dispatch_get_main_queue(),
+        ^{
+            UIWindow *strongWin = weakWin;
+            if (strongWin && strongWin != gAcsbFallbackWindow &&
+                !_acsbIsInternalSystemWindow(strongWin) &&
+                !_acsbIsWinitManagedWindow(strongWin) &&
+                strongWin.rootViewController &&
+                strongWin.rootViewController.isViewLoaded &&
+                strongWin.rootViewController.view.window == strongWin) {
+                _acsbSyncFullBleedSubviews(strongWin.rootViewController.view);
+            }
+        }
+    );
 }
 
 static void _acsbAdoptRealWindow(UIWindow *win) {
@@ -304,9 +450,9 @@ static void _acsbAdoptRealWindow(UIWindow *win) {
                     [rv setNeedsLayout];
                 } else {
                     rv.frame = bounds;
-                    _acsbSyncFullBleedSubviews(rv);
                     [rv setNeedsLayout];
                     [rv layoutIfNeeded];
+                    _acsbSyncFullBleedSubviews(rv);
                 }
             }
         }
@@ -318,11 +464,20 @@ static void _acsbAdoptRealWindow(UIWindow *win) {
         gAcsbFallbackWindow = nil;
     }
     __AppleCrossSceneBridgeDelegate *del = gAcsbActiveDelegate;
-    if (del && (!del.window || del.window == fb)) {
-        del.window = win;
+    if (del) {
+        if (!del.window || del.window == fb) {
+            del.window = win;
+        }
+        // F50: Always clear `_acsbCreatedFallbackWindow` once a real window has been adopted so
+        // subsequent scene lifecycle events never mistake the real window (e.g. Godot DisplayServerIOS)
+        // for a synthetic fallback window and hide/detach it!
+        if (del.window != fb) {
+            [del _acsbClearFallbackFlag];
+        }
     }
     gAcsbInAdopt = NO;
     _acsbScheduleFullBleedSync(win);
+    _acsbNotifyActiveOnceIfForeground(win);
 }
 
 @implementation UIView (__AppleCrossSceneBridgeFullBleed)
@@ -381,6 +536,10 @@ static void _acsbAdoptRealWindow(UIWindow *win) {
     BOOL _acsbCreatedFallbackWindow;
 }
 
+- (void)_acsbClearFallbackFlag {
+    _acsbCreatedFallbackWindow = NO;
+}
+
 + (void)load {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -412,15 +571,16 @@ static void _acsbAdoptRealWindow(UIWindow *win) {
     if (win == gAcsbFallbackWindow) {
         return;
     }
+    UIWindow *prevFallback = _acsbCreatedFallbackWindow ? (gAcsbFallbackWindow ?: self.window) : gAcsbFallbackWindow;
+    if (prevFallback && prevFallback != win) {
+        prevFallback.hidden = YES;
+        prevFallback.windowScene = nil;
+    }
+    _acsbCreatedFallbackWindow = NO;
+    gAcsbFallbackWindow = nil;
     _acsbAdoptRealWindow(win);
-    if (!self.window || _acsbCreatedFallbackWindow) {
-        if (_acsbCreatedFallbackWindow && self.window && self.window != win) {
-            self.window.hidden = YES;
-            self.window.windowScene = nil;
-        }
+    if (!self.window || self.window == prevFallback) {
         self.window = win;
-        _acsbCreatedFallbackWindow = NO;
-        gAcsbFallbackWindow = nil;
     }
     [win makeKeyAndVisible];
 }
@@ -486,7 +646,18 @@ static void _acsbAdoptRealWindow(UIWindow *win) {
     if (bounds.size.width > 0.0 && bounds.size.height > 0.0) {
         fallback.frame = bounds;
     }
-    fallback.rootViewController = [[UIViewController alloc] init];
+    // F50: Keep synthetic fallback window completely transparent, non-interactive, and below
+    // UIWindowLevelNormal so late-attaching game/engine windows (Godot 4 DisplayServerIOS) are
+    // never occluded by an opaque black layer.
+    fallback.backgroundColor = [UIColor clearColor];
+    fallback.opaque = NO;
+    fallback.userInteractionEnabled = NO;
+    fallback.windowLevel = UIWindowLevelNormal - 1.0;
+    UIViewController *fbVc = [[UIViewController alloc] init];
+    fbVc.view.backgroundColor = [UIColor clearColor];
+    fbVc.view.opaque = NO;
+    fbVc.view.userInteractionEnabled = NO;
+    fallback.rootViewController = fbVc;
     self.window = fallback;
     _acsbCreatedFallbackWindow = YES;
     gAcsbFallbackWindow = fallback;
@@ -501,7 +672,7 @@ static void _acsbAdoptRealWindow(UIWindow *win) {
     id obj = note.object;
     if ([obj isKindOfClass:[UIWindow class]]) {
         UIWindow *win = (UIWindow *)obj;
-        if (win == gAcsbFallbackWindow || (win == self.window && _acsbCreatedFallbackWindow)) {
+        if (win == gAcsbFallbackWindow || _acsbIsInternalSystemWindow(win)) {
             return;
         }
         if (win.windowScene == nil || _acsbCreatedFallbackWindow || win.windowScene != ws) {
@@ -539,7 +710,17 @@ static void _acsbAdoptRealWindow(UIWindow *win) {
             [strongSelf _acsbAttachWindowsToScene:strongScene];
         }
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+    int64_t retryDelaysMs[3] = {120, 400, 800};
+    for (int i = 0; i < 3; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(retryDelaysMs[i] * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            __AppleCrossSceneBridgeDelegate *strongSelf = weakSelf;
+            UIWindowScene *strongScene = weakScene;
+            if (strongSelf && strongScene) {
+                [strongSelf _acsbAttachWindowsToScene:strongScene];
+            }
+        });
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         __AppleCrossSceneBridgeDelegate *strongSelf = weakSelf;
         UIWindowScene *strongScene = weakScene;
         if (strongSelf && strongScene) {
@@ -576,8 +757,41 @@ static void _acsbAdoptRealWindow(UIWindow *win) {
     }
 }
 
+// P5 Power Fix: Recursively pause/resume CADisplayLink & MTKView/GDTView/GodotView render loops
+// when entering background (`0 Hz` background GPU submissions, preventing battery drain & 0xdead10cc/GPU kills)!
+static void _acsbSetViewTreeRenderPaused(UIView *root, BOOL paused) {
+    if (!root) {
+        return;
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    if (_acsbIsGodotView(root)) {
+        SEL selPrimary = NSSelectorFromString(paused ? @"stopRendering" : @"startRendering");
+        SEL selAlt = NSSelectorFromString(paused ? @"stopAnimation" : @"startAnimation");
+        if ([root respondsToSelector:selPrimary]) {
+            [root performSelector:selPrimary];
+        } else if ([root respondsToSelector:selAlt]) {
+            [root performSelector:selAlt];
+        }
+    }
+    Class mtkCls = NSClassFromString(@"MTKView");
+    if (mtkCls && [root isKindOfClass:mtkCls]) {
+        @try {
+            [root setValue:@(paused) forKey:@"paused"];
+        } @catch (__unused NSException *exc) {
+        }
+    }
+#pragma clang diagnostic pop
+    for (UIView *child in [root.subviews copy]) {
+        _acsbSetViewTreeRenderPaused(child, paused);
+    }
+}
+
 - (void)sceneWillResignActive:(UIScene *)scene {
     (void)scene;
+    if (self.window) {
+        _acsbSetViewTreeRenderPaused(self.window, YES);
+    }
     UIApplication *app = [UIApplication sharedApplication];
     id<UIApplicationDelegate> appDel = app.delegate;
     if (appDel && [appDel respondsToSelector:@selector(applicationWillResignActive:)]) {
@@ -592,10 +806,16 @@ static void _acsbAdoptRealWindow(UIWindow *win) {
     if (appDel && [appDel respondsToSelector:@selector(applicationWillEnterForeground:)]) {
         [appDel applicationWillEnterForeground:app];
     }
+    if (self.window) {
+        _acsbSetViewTreeRenderPaused(self.window, NO);
+    }
 }
 
 - (void)sceneDidEnterBackground:(UIScene *)scene {
     (void)scene;
+    if (self.window) {
+        _acsbSetViewTreeRenderPaused(self.window, YES);
+    }
     UIApplication *app = [UIApplication sharedApplication];
     id<UIApplicationDelegate> appDel = app.delegate;
     if (appDel && [appDel respondsToSelector:@selector(applicationDidEnterBackground:)]) {

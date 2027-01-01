@@ -510,6 +510,641 @@ pub fn resolve_xcframework_slice(
     ))
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct XcframeworkSliceSpec {
+    pub binary_path: PathBuf,
+    pub headers_dir: Option<PathBuf>,
+    pub platform: String,
+    pub variant: Option<String>,
+    pub arches: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct XcframeworkPackConfig {
+    pub output_path: PathBuf,
+    pub slices: Vec<XcframeworkSliceSpec>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct XcframeworkPackReport {
+    pub ok: bool,
+    pub output_path: String,
+    pub slice_count: usize,
+    pub library_ids: Vec<String>,
+    pub elapsed_ms: f64,
+}
+
+fn detect_binary_arches(path: &Path) -> Vec<String> {
+    let Ok(mut fh) = File::open(path) else {
+        return vec!["arm64".to_string()];
+    };
+    let fat = parse_fat_slices(&mut fh);
+    if !fat.is_empty() {
+        let mut out = Vec::new();
+        for (cpu, _, _, _) in fat {
+            let name = match cpu {
+                CPU_TYPE_ARM64 => "arm64",
+                CPU_TYPE_X86_64 => "x86_64",
+                _ => continue,
+            };
+            if !out.iter().any(|s| s == name) {
+                out.push(name.to_string());
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let _ = fh.seek(SeekFrom::Start(0));
+    let mut hdr = [0u8; 16];
+    if fh.read_exact(&mut hdr).is_ok() {
+        let m: [u8; 4] = hdr[0..4].try_into().unwrap();
+        if m == MH_MAGIC_64_LE {
+            let cpu = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+            if cpu == CPU_TYPE_X86_64 {
+                return vec!["x86_64".to_string()];
+            }
+        }
+    }
+    vec!["arm64".to_string()]
+}
+
+pub fn run_xcframework_pack(cfg: &XcframeworkPackConfig) -> Result<XcframeworkPackReport, String> {
+    let t0 = std::time::Instant::now();
+    if cfg.slices.is_empty() {
+        return Err("xcframework-pack requires at least one --slice".to_string());
+    }
+    if cfg.output_path.exists() {
+        fs::remove_dir_all(&cfg.output_path).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(&cfg.output_path).map_err(|e| e.to_string())?;
+
+    let mut plist_dicts = Vec::with_capacity(cfg.slices.len());
+    let mut library_ids = Vec::with_capacity(cfg.slices.len());
+
+    for spec in &cfg.slices {
+        if !spec.binary_path.exists() {
+            return Err(format!(
+                "XCFramework slice binary not found: {}",
+                spec.binary_path.display()
+            ));
+        }
+        let arches = if spec.arches.is_empty() {
+            detect_binary_arches(&spec.binary_path)
+        } else {
+            spec.arches.clone()
+        };
+        let plat = spec.platform.trim().to_ascii_lowercase();
+        let arch_join = arches.join("_");
+        let lib_id = match spec.variant.as_deref() {
+            Some(v) if !v.trim().is_empty() => format!("{plat}-{arch_join}-{}", v.trim()),
+            _ => format!("{plat}-{arch_join}"),
+        };
+        let slice_dir = cfg.output_path.join(&lib_id);
+        fs::create_dir_all(&slice_dir).map_err(|e| e.to_string())?;
+
+        let bin_name = spec
+            .binary_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("libSlice.a");
+        let dst_bin = slice_dir.join(bin_name);
+        if spec.binary_path.is_dir() {
+            for ent in crate::constants::safe_walk_dir(&spec.binary_path, false) {
+                let rel = ent.path.strip_prefix(&spec.binary_path).unwrap_or(&ent.path);
+                let target = dst_bin.join(rel);
+                if !ent.is_symlink && ent.is_dir() {
+                    fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                } else if !ent.is_symlink && ent.is_file() {
+                    if let Some(p) = target.parent() {
+                        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                    }
+                    fs::copy(&ent.path, &target).map_err(|e| e.to_string())?;
+                }
+            }
+        } else {
+            fs::copy(&spec.binary_path, &dst_bin).map_err(|e| e.to_string())?;
+        }
+
+        let mut has_headers = false;
+        if let Some(hdir) = &spec.headers_dir {
+            if hdir.is_dir() {
+                let dst_hdr = slice_dir.join("Headers");
+                fs::create_dir_all(&dst_hdr).map_err(|e| e.to_string())?;
+                for ent in crate::constants::safe_walk_dir(hdir, false) {
+                    if !ent.is_symlink && ent.is_file() {
+                        let rel = ent.path.strip_prefix(hdir).unwrap_or(&ent.path);
+                        let target = dst_hdr.join(rel);
+                        if let Some(p) = target.parent() {
+                            fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                        }
+                        fs::copy(&ent.path, &target).map_err(|e| e.to_string())?;
+                        has_headers = true;
+                    }
+                }
+            }
+        }
+
+        let arch_xml: String = arches
+            .iter()
+            .map(|a| format!("        <string>{a}</string>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut dict_lines = vec![
+            "    <dict>".to_string(),
+        ];
+        if has_headers {
+            dict_lines.push("      <key>HeadersPath</key><string>Headers</string>".to_string());
+        }
+        dict_lines.push(format!("      <key>LibraryIdentifier</key><string>{lib_id}</string>"));
+        dict_lines.push(format!("      <key>LibraryPath</key><string>{bin_name}</string>"));
+        dict_lines.push("      <key>SupportedArchitectures</key>\n      <array>".to_string());
+        dict_lines.push(arch_xml);
+        dict_lines.push("      </array>".to_string());
+        dict_lines.push(format!("      <key>SupportedPlatform</key><string>{plat}</string>"));
+        if let Some(v) = &spec.variant {
+            if !v.trim().is_empty() {
+                dict_lines.push(format!(
+                    "      <key>SupportedPlatformVariant</key><string>{}</string>",
+                    v.trim()
+                ));
+            }
+        }
+        dict_lines.push("    </dict>".to_string());
+        plist_dicts.push(dict_lines.join("\n"));
+        library_ids.push(lib_id);
+    }
+
+    let info_plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+           <key>AvailableLibraries</key>\n\
+           <array>\n\
+         {}\n\
+           </array>\n\
+           <key>CFBundlePackageType</key><string>XFWK</string>\n\
+           <key>XCFrameworkFormatVersion</key><string>1.0</string>\n\
+         </dict>\n\
+         </plist>\n",
+        plist_dicts.join("\n")
+    );
+    fs::write(cfg.output_path.join("Info.plist"), info_plist.as_bytes())
+        .map_err(|e| e.to_string())?;
+
+    Ok(XcframeworkPackReport {
+        ok: true,
+        output_path: cfg.output_path.to_string_lossy().to_string(),
+        slice_count: library_ids.len(),
+        library_ids,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+
+// ============================================================================
+// Pure-Rust BSD `.a` Ranlib Indexer (`__.SYMDEF SORTED`) & Universal2 `lipo-create`
+// ============================================================================
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LipoCreateConfig {
+    pub inputs: Vec<PathBuf>,
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LipoSliceMeta {
+    pub arch: String,
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub align_bits: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LipoCreateReport {
+    pub ok: bool,
+    pub output_path: String,
+    pub is_fat64: bool,
+    pub is_static_archive: bool,
+    pub slice_count: usize,
+    pub total_bytes: u64,
+    pub slices: Vec<LipoSliceMeta>,
+    pub elapsed_ms: f64,
+}
+
+fn cputype_to_arch_name(cputype: u32, cpusubtype: u32) -> String {
+    match cputype {
+        CPU_TYPE_ARM64 => {
+            if (cpusubtype & 0xFF) == 2 {
+                "arm64e".to_string()
+            } else {
+                "arm64".to_string()
+            }
+        }
+        0x0200_000C => "arm64_32".to_string(),
+        CPU_TYPE_X86_64 => "x86_64".to_string(),
+        other => format!("cpu_0x{other:08x}"),
+    }
+}
+
+fn extract_defined_ext_symbols_from_macho64_obj(obj: &[u8]) -> Vec<String> {
+    if obj.len() < 32 || obj[..4] != MH_MAGIC_64_LE {
+        return Vec::new();
+    }
+    let ncmds = u32::from_le_bytes(obj[16..20].try_into().unwrap()) as usize;
+    let sizeofcmds = u32::from_le_bytes(obj[20..24].try_into().unwrap()) as usize;
+    if 32 + sizeofcmds > obj.len() {
+        return Vec::new();
+    }
+    let mut pos = 32usize;
+    let mut syms = Vec::new();
+    for _ in 0..ncmds {
+        if pos + 8 > 32 + sizeofcmds {
+            break;
+        }
+        let cmd = u32::from_le_bytes(obj[pos..pos + 4].try_into().unwrap());
+        let csz = u32::from_le_bytes(obj[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if csz < 8 || pos + csz > 32 + sizeofcmds {
+            break;
+        }
+        if cmd == 0x02 && csz >= 24 {
+            let symoff = u32::from_le_bytes(obj[pos + 8..pos + 12].try_into().unwrap()) as usize;
+            let nsyms = u32::from_le_bytes(obj[pos + 12..pos + 16].try_into().unwrap()) as usize;
+            let stroff = u32::from_le_bytes(obj[pos + 16..pos + 20].try_into().unwrap()) as usize;
+            let strsize = u32::from_le_bytes(obj[pos + 20..pos + 24].try_into().unwrap()) as usize;
+            if symoff.saturating_add(nsyms * 16) <= obj.len()
+                && stroff.saturating_add(strsize) <= obj.len()
+            {
+                let strtab = &obj[stroff..stroff + strsize];
+                for i in 0..nsyms {
+                    let e = symoff + i * 16;
+                    let strx = u32::from_le_bytes(obj[e..e + 4].try_into().unwrap()) as usize;
+                    let n_type = obj[e + 4];
+                    // N_EXT = 0x01, N_TYPE = 0x0E, N_UNDF = 0x00, N_STAB = 0xE0
+                    if (n_type & 0xE0) == 0
+                        && (n_type & 0x01) != 0
+                        && (n_type & 0x0E) != 0
+                        && strx < strtab.len()
+                    {
+                        let tail = &strtab[strx..];
+                        let nul = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                        if nul > 0 {
+                            if let Ok(s) = std::str::from_utf8(&tail[..nul]) {
+                                syms.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        pos += csz;
+    }
+    syms
+}
+
+fn format_bsd_ar_member(name: &str, payload: &[u8]) -> Vec<u8> {
+    let (hdr_name, extra_name) = if name.len() > 15 || name.contains(' ') {
+        let mut ext = name.as_bytes().to_vec();
+        // Pad extended name so payload begins on an 8-byte boundary (!<arch>\n = 8, ar_hdr = 60 -> 68; +4 mod 8 == 0!)
+        while (68 + ext.len()) % 8 != 0 {
+            ext.push(0);
+        }
+        (format!("#1/{}", ext.len()), ext)
+    } else {
+        (name.to_string(), Vec::new())
+    };
+    let total_payload = extra_name.len() + payload.len();
+    let hdr = format!(
+        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+        hdr_name, "1700000000", "0", "0", "100644", total_payload
+    );
+    let mut out = Vec::with_capacity(60 + total_payload + 1);
+    out.extend_from_slice(hdr.as_bytes());
+    out.extend_from_slice(&extra_name);
+    out.extend_from_slice(payload);
+    if total_payload % 2 != 0 {
+        out.push(b'\n');
+    }
+    out
+}
+
+/// Pack in-memory Mach-O `.o` objects into a Darwin-compliant BSD static library (`!<arch>\n`)
+/// complete with a sorted `__.SYMDEF SORTED` ranlib table of contents (`0` `llvm-ranlib` calls!).
+pub fn pack_bsd_static_archive_with_symdef(objects: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut member_chunks: Vec<(Vec<u8>, Vec<String>)> = Vec::with_capacity(objects.len());
+    for (idx, (name, bytes)) in objects.iter().enumerate() {
+        let short = Path::new(name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unit.o");
+        let clean = if short.ends_with(".o") {
+            format!("{idx}_{short}")
+        } else {
+            format!("{idx}_{short}.o")
+        };
+        let syms = extract_defined_ext_symbols_from_macho64_obj(bytes);
+        let chunk = format_bsd_ar_member(&clean, bytes);
+        member_chunks.push((chunk, syms));
+    }
+
+    // Two-pass offset computation so `ranlib` `ran_off` values point to exact member header offsets!
+    let build_symdef_payload = |symdef_member_len: usize| -> Vec<u8> {
+        let mut entries: Vec<(String, u32)> = Vec::new();
+        let mut cur_off = 8usize + symdef_member_len;
+        for (chunk, syms) in &member_chunks {
+            for s in syms {
+                entries.push((s.clone(), cur_off as u32));
+            }
+            cur_off += chunk.len();
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.dedup_by(|a, b| a.0 == b.0);
+
+        let ranlib_bytes_len = (entries.len() * 8) as u32;
+        let mut strtab = Vec::new();
+        let mut ranlibs: Vec<(u32, u32)> = Vec::with_capacity(entries.len());
+        for (sym, moff) in &entries {
+            let strx = strtab.len() as u32;
+            strtab.extend_from_slice(sym.as_bytes());
+            strtab.push(0);
+            ranlibs.push((strx, *moff));
+        }
+        while strtab.len() % 4 != 0 {
+            strtab.push(0);
+        }
+        let mut payload = Vec::with_capacity(8 + entries.len() * 8 + strtab.len());
+        payload.extend_from_slice(&ranlib_bytes_len.to_le_bytes());
+        for (strx, moff) in ranlibs {
+            payload.extend_from_slice(&strx.to_le_bytes());
+            payload.extend_from_slice(&moff.to_le_bytes());
+        }
+        payload.extend_from_slice(&(strtab.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&strtab);
+        payload
+    };
+
+    let draft_payload = build_symdef_payload(0);
+    let draft_member = format_bsd_ar_member("__.SYMDEF SORTED", &draft_payload);
+    let final_payload = build_symdef_payload(draft_member.len());
+    let final_symdef = format_bsd_ar_member("__.SYMDEF SORTED", &final_payload);
+    debug_assert_eq!(draft_member.len(), final_symdef.len());
+
+    let total_sz: usize = 8 + final_symdef.len() + member_chunks.iter().map(|(c, _)| c.len()).sum::<usize>();
+    let mut ar = Vec::with_capacity(total_sz);
+    ar.extend_from_slice(AR_MAGIC);
+    ar.extend_from_slice(&final_symdef);
+    for (chunk, _) in member_chunks {
+        ar.extend_from_slice(&chunk);
+    }
+    ar
+}
+
+fn detect_bsd_archive_cpu(ar: &[u8]) -> Result<(u32, u32), String> {
+    if ar.len() < 68 || &ar[..8] != AR_MAGIC {
+        return Err("Invalid BSD static archive header".to_string());
+    }
+    let mut pos = 8usize;
+    while pos + 60 <= ar.len() {
+        let name_field = std::str::from_utf8(&ar[pos..pos + 16]).unwrap_or("").trim();
+        let size_field = std::str::from_utf8(&ar[pos + 48..pos + 58]).unwrap_or("").trim();
+        let sz: usize = size_field.parse().unwrap_or(0);
+        let body_start = pos + 60;
+        if body_start + sz > ar.len() {
+            break;
+        }
+        let mut payload_off = body_start;
+        if let Some(ext_len_str) = name_field.strip_prefix("#1/") {
+            if let Ok(ext_n) = ext_len_str.trim().parse::<usize>() {
+                if payload_off + ext_n <= body_start + sz {
+                    payload_off += ext_n;
+                }
+            }
+        }
+        let member = &ar[payload_off..body_start + sz];
+        if member.len() >= 16 && member[..4] == MH_MAGIC_64_LE {
+            let cpu = u32::from_le_bytes(member[4..8].try_into().unwrap());
+            let sub = u32::from_le_bytes(member[8..12].try_into().unwrap());
+            return Ok((cpu, sub));
+        }
+        pos = body_start + sz + (sz % 2);
+    }
+    Err("BSD `.a` archive contains zero 64-bit Mach-O `.o` members to infer CPU architecture".to_string())
+}
+
+type ThinArchSlice = (u32, u32, Vec<u8>);
+
+fn extract_thin_slices_from_bytes(label: &str, raw: &[u8]) -> Result<(bool, Vec<ThinArchSlice>), String> {
+    if raw.len() < 8 {
+        return Err(format!("{label}: input too small ({} bytes)", raw.len()));
+    }
+    if &raw[..8] == AR_MAGIC {
+        let (cpu, sub) = detect_bsd_archive_cpu(raw)?;
+        return Ok((true, vec![(cpu, sub, raw.to_vec())]));
+    }
+    let be_magic = u32::from_be_bytes(raw[..4].try_into().unwrap());
+    if be_magic == FAT_MAGIC_32_BE || be_magic == FAT_MAGIC_64_BE {
+        let is_64 = be_magic == FAT_MAGIC_64_BE;
+        let esz = if is_64 { 32 } else { 20 };
+        let nfat = u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize;
+        if nfat == 0 || nfat > 32 || raw.len() < 8 + nfat * esz {
+            return Err(format!("{label}: invalid fat header ({nfat} slices)"));
+        }
+        let mut out = Vec::with_capacity(nfat);
+        let mut is_ar = false;
+        for i in 0..nfat {
+            let b = 8 + i * esz;
+            let cpu = u32::from_be_bytes(raw[b..b + 4].try_into().unwrap());
+            let sub = u32::from_be_bytes(raw[b + 4..b + 8].try_into().unwrap());
+            let (off, sz) = if is_64 {
+                (
+                    u64::from_be_bytes(raw[b + 8..b + 16].try_into().unwrap()) as usize,
+                    u64::from_be_bytes(raw[b + 16..b + 24].try_into().unwrap()) as usize,
+                )
+            } else {
+                (
+                    u32::from_be_bytes(raw[b + 8..b + 12].try_into().unwrap()) as usize,
+                    u32::from_be_bytes(raw[b + 12..b + 16].try_into().unwrap()) as usize,
+                )
+            };
+            if off.saturating_add(sz) > raw.len() {
+                return Err(format!("{label}: fat slice #{i} out of bounds"));
+            }
+            let sl = raw[off..off + sz].to_vec();
+            if sl.len() >= 8 && &sl[..8] == AR_MAGIC {
+                is_ar = true;
+            }
+            out.push((cpu, sub, sl));
+        }
+        return Ok((is_ar, out));
+    }
+    if raw.len() >= 16 && (raw[..4] == MH_MAGIC_64_LE || raw[..4] == MH_MAGIC_32_LE) {
+        let cpu = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        let sub = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        return Ok((false, vec![(cpu, sub, raw.to_vec())]));
+    }
+    if raw.len() >= 16 && (raw[..4] == MH_MAGIC_64_BE || raw[..4] == MH_MAGIC_32_BE) {
+        let cpu = u32::from_be_bytes(raw[4..8].try_into().unwrap());
+        let sub = u32::from_be_bytes(raw[8..12].try_into().unwrap());
+        return Ok((false, vec![(cpu, sub, raw.to_vec())]));
+    }
+    Err(format!("{label}: unrecognized Mach-O or BSD archive magic"))
+}
+
+/// Pure-Rust in-memory Universal2 (`0xCAFEBABE` / `0xCAFEBABF`) combiner enforcing Apple Silicon
+/// `16 KiB` (`align_bits = 14`) alignment for `arm64` Mach-O slices and `4 KiB` (`align_bits = 12`)
+/// for `x86_64` Mach-O slices (`8`-byte `align_bits = 3` for fat static `.a` archives).
+pub fn lipo_combine_slices_in_memory(
+    raw_inputs: &[(&str, &[u8])],
+) -> Result<(Vec<u8>, bool, bool, Vec<LipoSliceMeta>), String> {
+    if raw_inputs.is_empty() {
+        return Err("lipo-create requires at least 1 input slice".to_string());
+    }
+    let mut slices: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    let mut saw_ar: Option<bool> = None;
+
+    for (label, bytes) in raw_inputs {
+        let (is_ar, extracted) = extract_thin_slices_from_bytes(label, bytes)?;
+        if let Some(prev_ar) = saw_ar {
+            if prev_ar != is_ar {
+                return Err("lipo-create cannot mix static `.a` archives and linked Mach-O binaries".to_string());
+            }
+        } else {
+            saw_ar = Some(is_ar);
+        }
+        for (cpu, sub, sl) in extracted {
+            if slices.iter().any(|&(c, s, _)| c == cpu && (s & 0xFF) == (sub & 0xFF)) {
+                return Err(format!(
+                    "lipo-create duplicate architecture slice: {}",
+                    cputype_to_arch_name(cpu, sub)
+                ));
+            }
+            slices.push((cpu, sub, sl));
+        }
+    }
+
+    let is_static_ar = saw_ar.unwrap_or(false);
+    // Canonical Apple `lipo` ordering: `x86_64` before `arm64`
+    slices.sort_by_key(|&(cpu, sub, _)| {
+        let rank = match cpu {
+            CPU_TYPE_X86_64 => 0u8,
+            CPU_TYPE_ARM64 => 1u8,
+            _ => 2u8,
+        };
+        (rank, cpu, sub & 0xFF)
+    });
+
+    let align_bits_for = |cpu: u32| -> u32 {
+        if is_static_ar {
+            3 // 8-byte alignment for static `.a` archive slices (matching Apple `libtool -static` / `lipo`)
+        } else if cpu == CPU_TYPE_ARM64 || cpu == 0x0200_000C {
+            14 // 16,384-byte page alignment mandatory on Apple Silicon / iOS / visionOS
+        } else {
+            12 // 4,096-byte page alignment for x86_64
+        }
+    };
+
+    let layout_for = |is_fat64: bool| -> (usize, Vec<(u64, u64, u32)>) {
+        let esz = if is_fat64 { 32 } else { 20 };
+        let hdr_end = 8 + slices.len() * esz;
+        let mut cur = hdr_end as u64;
+        let mut meta = Vec::with_capacity(slices.len());
+        for &(cpu, _, ref sl) in &slices {
+            let abits = align_bits_for(cpu);
+            let align = 1u64 << abits;
+            cur = (cur + align - 1) & !(align - 1);
+            let sz = sl.len() as u64;
+            meta.push((cur, sz, abits));
+            cur += sz;
+        }
+        (cur as usize, meta)
+    };
+
+    let (tot32, meta32) = layout_for(false);
+    let needs_64 = meta32
+        .iter()
+        .any(|&(off, sz, _)| off > u32::MAX as u64 || sz > u32::MAX as u64 || off.saturating_add(sz) > u32::MAX as u64);
+    let (total_len, meta, is_fat64) = if needs_64 {
+        let (t64, m64) = layout_for(true);
+        (t64, m64, true)
+    } else {
+        (tot32, meta32, false)
+    };
+
+    let mut out = vec![0u8; total_len];
+    let magic = if is_fat64 { FAT_MAGIC_64_BE } else { FAT_MAGIC_32_BE };
+    out[0..4].copy_from_slice(&magic.to_be_bytes());
+    out[4..8].copy_from_slice(&(slices.len() as u32).to_be_bytes());
+
+    let esz = if is_fat64 { 32 } else { 20 };
+    let mut report_slices = Vec::with_capacity(slices.len());
+    for (idx, ((cpu, sub, sl), (off, sz, abits))) in slices.into_iter().zip(meta).enumerate() {
+        let b = 8 + idx * esz;
+        out[b..b + 4].copy_from_slice(&cpu.to_be_bytes());
+        out[b + 4..b + 8].copy_from_slice(&sub.to_be_bytes());
+        if is_fat64 {
+            out[b + 8..b + 16].copy_from_slice(&off.to_be_bytes());
+            out[b + 16..b + 24].copy_from_slice(&sz.to_be_bytes());
+            out[b + 24..b + 28].copy_from_slice(&abits.to_be_bytes());
+            out[b + 28..b + 32].copy_from_slice(&0u32.to_be_bytes());
+        } else {
+            out[b + 8..b + 12].copy_from_slice(&(off as u32).to_be_bytes());
+            out[b + 12..b + 16].copy_from_slice(&(sz as u32).to_be_bytes());
+            out[b + 16..b + 20].copy_from_slice(&abits.to_be_bytes());
+        }
+        out[off as usize..(off + sz) as usize].copy_from_slice(&sl);
+        report_slices.push(LipoSliceMeta {
+            arch: cputype_to_arch_name(cpu, sub),
+            cputype: cpu,
+            cpusubtype: sub,
+            offset: off,
+            size: sz,
+            align_bits: abits,
+        });
+    }
+
+    Ok((out, is_fat64, is_static_ar, report_slices))
+}
+
+pub fn run_lipo_create(cfg: &LipoCreateConfig) -> Result<LipoCreateReport, String> {
+    let t0 = std::time::Instant::now();
+    if cfg.inputs.is_empty() {
+        return Err("lipo-create requires at least one --input <path>".to_string());
+    }
+    let mut loaded: Vec<(String, Vec<u8>)> = Vec::with_capacity(cfg.inputs.len());
+    for p in &cfg.inputs {
+        let raw = fs::read(p).map_err(|e| format!("Failed reading {}: {e}", p.display()))?;
+        loaded.push((p.to_string_lossy().to_string(), raw));
+    }
+    let refs: Vec<(&str, &[u8])> = loaded.iter().map(|(l, b)| (l.as_str(), b.as_slice())).collect();
+    let (fat_bytes, is_fat64, is_static_archive, slices) = lipo_combine_slices_in_memory(&refs)?;
+    if let Some(parent) = cfg.output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    fs::write(&cfg.output, &fat_bytes)
+        .map_err(|e| format!("Failed writing {}: {e}", cfg.output.display()))?;
+    #[cfg(unix)]
+    if !is_static_archive {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&cfg.output, fs::Permissions::from_mode(0o755));
+    }
+    Ok(LipoCreateReport {
+        ok: true,
+        output_path: cfg.output.to_string_lossy().to_string(),
+        is_fat64,
+        is_static_archive,
+        slice_count: slices.len(),
+        total_bytes: fat_bytes.len() as u64,
+        slices,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

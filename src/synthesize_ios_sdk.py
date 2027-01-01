@@ -2560,6 +2560,43 @@ def _patch_uikit_uidevice_geometry_import(sdk_dir: Path) -> None:
         hp.write_text(patched, encoding="utf-8", newline="\n")
 
 
+_IOS26_BACKGROUNDTASKS_CLASSES: tuple[str, ...] = (
+    "BGContinuedProcessingTask",
+    "BGContinuedProcessingTaskRequest",
+)
+
+
+def _patch_ios_backgroundtasks_tbd(sdk_dir: Path, *, llvm_sys: str) -> None:
+    """Inject iOS 26+ `BGContinuedProcessingTask` and `BGContinuedProcessingTaskRequest`
+    Objective-C class exports into `BackgroundTasks.tbd` (omitted from macOS CLT `.tbd` because
+    Apple marks them `API_UNAVAILABLE(macos, macCatalyst)` despite shipping headers in `BGTask.h`)."""
+    if llvm_sys != "ios":
+        return
+    fw = sdk_dir / "System" / "Library" / "Frameworks" / "BackgroundTasks.framework"
+    if not fw.is_dir():
+        return
+    for tbd_candidate in (fw / "Versions" / "A" / "BackgroundTasks.tbd", fw / "BackgroundTasks.tbd"):
+        if not tbd_candidate.is_file() or tbd_candidate.is_symlink():
+            continue
+        tbd_txt = tbd_candidate.read_text(encoding="utf-8", errors="ignore")
+        to_add = [cls for cls in _IOS26_BACKGROUNDTASKS_CLASSES if cls not in tbd_txt]
+        if not to_add or "objc-classes:" not in tbd_txt:
+            continue
+        ridx = tbd_txt.rfind("objc-classes:")
+        bidx = tbd_txt.find("[", ridx)
+        if bidx == -1:
+            continue
+        patched = (
+            tbd_txt[: bidx + 1]
+            + " "
+            + ", ".join(to_add)
+            + ","
+            + tbd_txt[bidx + 1 :]
+        )
+        tbd_candidate.unlink(missing_ok=True)
+        tbd_candidate.write_text(patched, encoding="utf-8", newline="\n")
+
+
 def _inject_glkit_ios_views_stub(sdk_dir: Path, *, llvm_sys: str) -> None:
     """Restore Clean-Room iOS/tvOS `GLKView.h`, `GLKViewController.h`, and `GLKit.tbd` Objective-C
     class exports (`GLKView`, `GLKViewController`) omitted from the macOS CLT `GLKit.framework`."""
@@ -4302,6 +4339,7 @@ def synthesize_ios_sdk(
                 ):
                     _inject_opengles_stub(sdk_dir, src_sdk=src_sdk)
                 _inject_glkit_ios_views_stub(sdk_dir, llvm_sys=llvm_sys)
+                _patch_ios_backgroundtasks_tbd(sdk_dir, llvm_sys=llvm_sys)
                 _patch_uikit_uidevice_geometry_import(sdk_dir)
                 _fix_visionos_header_availability_mismatches(sdk_dir, llvm_sys=llvm_sys)
                 _prune_macos_only_frameworks(sdk_dir, llvm_sys=llvm_sys)
@@ -4323,6 +4361,7 @@ def synthesize_ios_sdk(
         )
         if isinstance(_rust_single, dict) and _rust_single.get("ok") is True and (sdk_dir / "SDKSettings.json").is_file():
             _prune_macos_only_frameworks(sdk_dir, llvm_sys=llvm_sys)
+            _patch_ios_backgroundtasks_tbd(sdk_dir, llvm_sys=llvm_sys)
             _reexport_coreaudio_in_audio_swiftinterfaces(sdk_dir)
             if not marker.is_file():
                 marker.write_text(expected_marker, encoding="utf-8", newline="\n")
@@ -4381,6 +4420,7 @@ def synthesize_ios_sdk(
     # 5. Inject Clean-Room OpenGLES.framework stub & guard CLT-stripped framework includes
     _inject_opengles_stub(sdk_dir, src_sdk=src_sdk)
     _inject_glkit_ios_views_stub(sdk_dir, llvm_sys=llvm_sys)
+    _patch_ios_backgroundtasks_tbd(sdk_dir, llvm_sys=llvm_sys)
     _patch_uikit_uidevice_geometry_import(sdk_dir)
     _inject_devicediscoveryui_stub(sdk_dir, llvm_sys=llvm_sys, ios_version=ios_ver, is_sim=bool(spec["is_sim"]))
     _inject_watchkit_stub(sdk_dir, llvm_sys=llvm_sys)

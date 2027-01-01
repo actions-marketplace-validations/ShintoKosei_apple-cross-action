@@ -28,7 +28,6 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
-use walkdir::WalkDir;
 
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub const FAT_MAGIC: u32 = 0xCAFE_BABE;
@@ -301,6 +300,7 @@ pub fn align_thin_macho64_linkedit_stroff(data: &[u8]) -> Result<Option<Vec<u8>>
     let mut codesig_pos: Option<usize> = None;
     let mut cs_off = 0u64;
     let mut cs_size = 0u64;
+    let mut build_platform: Option<u32> = None;
 
     let mut table_refs: Vec<TableRef> = Vec::new();
 
@@ -435,6 +435,19 @@ pub fn align_thin_macho64_linkedit_stroff(data: &[u8]) -> Result<Option<Vec<u8>>
                 size: n_sz,
                 kind: "note".to_string(),
             });
+        } else if cmd == LC_BUILD_VERSION && cmdsize >= 24 {
+            build_platform = Some(read_u32(data, pos + 8, be));
+        } else if build_platform.is_none()
+            && matches!(cmd, 0x24 | 0x25 | 0x2F | 0x30)
+            && cmdsize >= 16
+        {
+            build_platform = Some(match cmd {
+                0x24 => PLATFORM_MACOS,
+                0x25 => PLATFORM_IOS,
+                0x2F => PLATFORM_TVOS,
+                0x30 => PLATFORM_WATCHOS,
+                _ => 0,
+            });
         }
 
         pos += cmdsize;
@@ -443,7 +456,14 @@ pub fn align_thin_macho64_linkedit_stroff(data: &[u8]) -> Result<Option<Vec<u8>>
     let Some(symtab_p) = symtab_pos else {
         return Ok(None);
     };
-    if strsize == 0 || stroff == 0 || (stroff % 8) == 0 {
+    // Apple macOS dyld & codesign accept 4-byte-aligned LC_SYMTAB.stroff (e.g. Go CGO_ENABLED=0),
+    // whereas iOS/tvOS/watchOS/visionOS dyld4 enforces 8-byte alignment.
+    let required_stroff_align: u64 = if build_platform == Some(PLATFORM_MACOS) {
+        4
+    } else {
+        8
+    };
+    if strsize == 0 || stroff == 0 || (stroff % required_stroff_align) == 0 {
         return Ok(None);
     }
 
@@ -867,19 +887,13 @@ pub fn run_macho_align(paths: &[PathBuf], check_only: bool) -> Result<MachoAlign
                 candidates.push(root.clone());
             }
         } else if meta.is_dir() {
-            for ent in WalkDir::new(root)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| {
-                    !(e.file_type().is_dir()
-                        && e.file_name()
-                            .to_str()
-                            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".dsym")))
-                })
-            {
-                let Ok(e) = ent else { continue };
-                if e.file_type().is_file() && is_linked_macho_file(e.path()) {
-                    candidates.push(e.into_path());
+            for ent in crate::constants::safe_walk_dir_filtered(root, false, |e| {
+                !(e.is_dir()
+                    && e.file_name_str()
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".dsym")))
+            }) {
+                if !ent.is_symlink && ent.is_file() && is_linked_macho_file(&ent.path) {
+                    candidates.push(ent.path);
                 }
             }
         }
@@ -1293,9 +1307,14 @@ fn parse_thin_macho64(
         pos += cmdsize;
     }
 
+    let required_stroff_align: u32 = if build_platform == Some(PLATFORM_MACOS) {
+        4
+    } else {
+        8
+    };
     let stroff_aligned = !(matches!(filetype, MH_EXECUTE | MH_DYLIB | MH_BUNDLE)
         && symtab_strsize > 0
-        && symtab_stroff.is_some_and(|o| o != 0 && (o % 8) != 0));
+        && symtab_stroff.is_some_and(|o| o != 0 && (o % required_stroff_align) != 0));
     if !stroff_aligned {
         return Err(format!(
             "{label}: mis-aligned LINKEDIT string pool, fileOffset=0x{:08X}",
@@ -1339,6 +1358,102 @@ fn parse_thin_macho64(
 
 type ParsedMachoSlice = (MachoSliceReport, Option<Vec<u8>>);
 
+pub fn parse_macho_bytes_raw(
+    display_label: &str,
+    data: &[u8],
+    strict_cs: bool,
+) -> Result<(bool, Vec<ParsedMachoSlice>), String> {
+    if data.len() < 8 {
+        return Err(format!(
+            "{display_label}: buffer too small to be Mach-O ({} bytes)",
+            data.len()
+        ));
+    }
+    let be_magic = u32::from_be_bytes(data[0..4].try_into().unwrap());
+    let le_magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
+
+    if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) || matches!(le_magic, FAT_MAGIC | FAT_MAGIC_64)
+    {
+        let (fat_be, is_fat64) = if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) {
+            (true, be_magic == FAT_MAGIC_64)
+        } else {
+            (false, le_magic == FAT_MAGIC_64)
+        };
+        let nfat = read_u32(data, 4, fat_be) as usize;
+        if nfat == 0 || nfat > 64 {
+            return Err(format!(
+                "{display_label}: invalid fat binary slice count ({nfat})"
+            ));
+        }
+        let entry_sz = if is_fat64 { 32 } else { 20 };
+        if 8 + nfat * entry_sz > data.len() {
+            return Err(format!(
+                "{display_label}: truncated fat arch table ({nfat} slices)"
+            ));
+        }
+        let mut parsed = Vec::with_capacity(nfat);
+        for idx in 0..nfat {
+            let eoff = 8 + idx * entry_sz;
+            let fat_cpu = read_u32(data, eoff, fat_be);
+            let (sl_off, sl_sz) = if is_fat64 {
+                (
+                    read_u64(data, eoff + 8, fat_be) as usize,
+                    read_u64(data, eoff + 16, fat_be) as usize,
+                )
+            } else {
+                (
+                    read_u32(data, eoff + 8, fat_be) as usize,
+                    read_u32(data, eoff + 12, fat_be) as usize,
+                )
+            };
+            let label = format!("{display_label}[slice {idx}]");
+            let (slice_info, ent) = parse_thin_macho64(data, sl_off, sl_sz, &label, strict_cs)?;
+            if slice_info.cputype != fat_cpu {
+                return Err(format!(
+                    "{label}: fat header cputype 0x{fat_cpu:08x} does not match Mach-O header cputype 0x{:08x}",
+                    slice_info.cputype
+                ));
+            }
+            parsed.push((slice_info, ent));
+        }
+        Ok((true, parsed))
+    } else if le_magic == MH_MAGIC_64 || be_magic == MH_MAGIC_64 {
+        let one = parse_thin_macho64(data, 0, data.len(), display_label, strict_cs)?;
+        Ok((false, vec![one]))
+    } else {
+        Err(format!(
+            "{display_label}: unrecognized Mach-O magic 0x{le_magic:08x} (BE 0x{be_magic:08x})"
+        ))
+    }
+}
+
+/// Zero-temp-file, 100% in-RAM thin64 / Fat32 / Fat64 Mach-O verifier (thread-safe & WASI-safe).
+pub fn verify_macho_bytes_in_memory(
+    label: &str,
+    data: &[u8],
+    require_codesign: bool,
+    strict_codesign: bool,
+) -> Result<MachoFileReport, String> {
+    let (is_universal, parsed) = parse_macho_bytes_raw(label, data, strict_codesign)?;
+    let opts = MachoVerifyOptions {
+        paths: Vec::new(),
+        expected_archs: None,
+        expected_platforms: None,
+        allowed_filetypes: None,
+        require_codesign,
+        strict_codesign,
+        check_linkage: false,
+        check_nested: false,
+        bundle_root: None,
+        executable_dir: None,
+        entitlements_path: None,
+        require_authentic_ui: false,
+        ui_stack: String::new(),
+        min_bytes: None,
+    };
+    verify_one_macho_constraints(Path::new(label), is_universal, &parsed, &opts, None, None)
+}
+
 fn parse_macho_file(
     file_path: &Path,
     strict_cs: bool,
@@ -1381,66 +1496,8 @@ fn parse_macho_file(
     #[cfg(target_arch = "wasm32")]
     let data: &[u8] = &raw_vec;
 
-    let be_magic = u32::from_be_bytes(data[0..4].try_into().unwrap());
-    let le_magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
-
-    if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) || matches!(le_magic, FAT_MAGIC | FAT_MAGIC_64)
-    {
-        let (fat_be, is_fat64) = if matches!(be_magic, FAT_MAGIC | FAT_MAGIC_64) {
-            (true, be_magic == FAT_MAGIC_64)
-        } else {
-            (false, le_magic == FAT_MAGIC_64)
-        };
-        let nfat = read_u32(data, 4, fat_be) as usize;
-        if nfat == 0 || nfat > 64 {
-            return Err(format!(
-                "{}: invalid fat binary slice count ({nfat})",
-                file_path.display()
-            ));
-        }
-        let entry_sz = if is_fat64 { 32 } else { 20 };
-        if 8 + nfat * entry_sz > data.len() {
-            return Err(format!(
-                "{}: truncated fat arch table ({nfat} slices)",
-                file_path.display()
-            ));
-        }
-        let mut parsed = Vec::with_capacity(nfat);
-        for idx in 0..nfat {
-            let eoff = 8 + idx * entry_sz;
-            let fat_cpu = read_u32(data, eoff, fat_be);
-            let (sl_off, sl_sz) = if is_fat64 {
-                (
-                    read_u64(data, eoff + 8, fat_be) as usize,
-                    read_u64(data, eoff + 16, fat_be) as usize,
-                )
-            } else {
-                (
-                    read_u32(data, eoff + 8, fat_be) as usize,
-                    read_u32(data, eoff + 12, fat_be) as usize,
-                )
-            };
-            let label = format!("{}[slice {idx}]", file_path.display());
-            let (slice_info, ent) = parse_thin_macho64(data, sl_off, sl_sz, &label, strict_cs)?;
-            if slice_info.cputype != fat_cpu {
-                return Err(format!(
-                    "{label}: fat header cputype 0x{fat_cpu:08x} does not match Mach-O header cputype 0x{:08x}",
-                    slice_info.cputype
-                ));
-            }
-            parsed.push((slice_info, ent));
-        }
-        Ok((true, parsed))
-    } else if le_magic == MH_MAGIC_64 || be_magic == MH_MAGIC_64 {
-        let label = file_path.to_string_lossy().into_owned();
-        let one = parse_thin_macho64(data, 0, data.len(), &label, strict_cs)?;
-        Ok((false, vec![one]))
-    } else {
-        Err(format!(
-            "{}: unrecognized Mach-O magic 0x{le_magic:08x} (BE 0x{be_magic:08x})",
-            file_path.display()
-        ))
-    }
+    let label = file_path.to_string_lossy();
+    parse_macho_bytes_raw(&label, data, strict_cs)
 }
 
 fn lex_normalize(p: &Path) -> PathBuf {
@@ -2013,18 +2070,15 @@ pub fn run_macho_verify(opts: &MachoVerifyOptions) -> MachoVerifyReport {
             continue;
         }
         if target.is_dir() {
-            let mut machos: Vec<PathBuf> = WalkDir::new(target)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| {
-                    !(e.file_type().is_dir()
-                        && e.file_name()
-                            .to_str()
+            let mut machos: Vec<PathBuf> =
+                crate::constants::safe_walk_dir_filtered(target, false, |e| {
+                    !(e.is_dir()
+                        && e.file_name_str()
                             .is_some_and(|n| n.to_ascii_lowercase().ends_with(".dsym")))
                 })
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file() && is_linked_macho_file(e.path()))
-                .map(|e| e.into_path())
+                .into_iter()
+                .filter(|e| !e.is_symlink && e.is_file() && is_linked_macho_file(&e.path))
+                .map(|e| e.path)
                 .collect();
             machos.sort();
             if machos.is_empty() {

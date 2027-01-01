@@ -266,8 +266,98 @@ fn encode_rrip_sl_chunks(target: &str) -> Result<Vec<Vec<u8>>, String> {
 #[derive(Clone)]
 enum NodeKind {
     Dir,
-    File { host_path: PathBuf, size: u64 },
-    Symlink { target: String },
+    File {
+        host_path: PathBuf,
+        size: u64,
+        in_memory_bytes: Option<Vec<u8>>,
+    },
+    Symlink {
+        target: String,
+    },
+}
+
+/// Pure-Rust Apple Finder `.DS_Store` Buddy Allocator (`0x00000001 "Bud1"` + `DSDB` B-tree)
+/// generator placing `<App>.app` at `(160, 200)` and `Applications` at `(480, 200)` (`Iloc` 16-byte blobs)
+/// directly in `BundleVfs` RAM with zero macOS Finder or temporary disk writes.
+pub fn synthesize_dmg_ds_store_bytes(app_bundle_name: &str) -> Vec<u8> {
+    fn encode_iloc_record(filename: &str, x: u32, y: u32) -> Vec<u8> {
+        let utf16: Vec<u16> = filename.encode_utf16().collect();
+        let mut rec = Vec::with_capacity(4 + utf16.len() * 2 + 12 + 16);
+        rec.extend_from_slice(&(utf16.len() as u32).to_be_bytes());
+        for u in utf16 {
+            rec.extend_from_slice(&u.to_be_bytes());
+        }
+        rec.extend_from_slice(b"Iloc");
+        rec.extend_from_slice(b"blob");
+        rec.extend_from_slice(&16u32.to_be_bytes());
+        rec.extend_from_slice(&x.to_be_bytes());
+        rec.extend_from_slice(&y.to_be_bytes());
+        rec.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00]);
+        rec
+    }
+
+    // Sort records case-insensitively by UTF-16 code units per Finder B-tree comparator
+    let mut items: Vec<(String, u32, u32)> = vec![
+        (app_bundle_name.to_string(), 160, 200),
+        ("Applications".to_string(), 480, 200),
+    ];
+    items.sort_by_key(|(nm, _, _)| nm.to_ascii_lowercase());
+
+    // Layout: 4B alignment header (0x00000001) + 32B Bud1 header + 2048B allocator/B-tree arena = 6144B standard file
+    // Block 1 (offset 0x0020 + 4 = 0x0024, size 32 = 2^5 -> addr code `0x00000020 | 5`): `DSDB` superblock
+    // Block 2 (offset 0x0400 + 4 = 0x0404, size 1024 = 2^10 -> addr code `0x00000400 | 10`): leaf B-tree node (P=0)
+    // Block 3 (offset 0x0800 + 4 = 0x0804, size 2048 = 2^11 -> addr code `0x00000800 | 11`): Bud1 root TOC + free list
+    let mut buf = vec![0u8; 0x1804];
+    buf[0..4].copy_from_slice(&1u32.to_be_bytes());
+    buf[4..8].copy_from_slice(b"Bud1");
+    buf[8..12].copy_from_slice(&0x0800u32.to_be_bytes()); // allocator offset (relative to byte 4)
+    buf[12..16].copy_from_slice(&0x0800u32.to_be_bytes()); // allocator size (2048 B)
+    buf[16..20].copy_from_slice(&0x0800u32.to_be_bytes()); // second copy of allocator offset
+
+    // Block 1 @ rel 0x0020 (`buf[0x24..0x44]`): `DSDB` B-tree header (root=2, levels=0, records=2, nodes=1, page=0x1000)
+    let dsdb = 0x24usize;
+    buf[dsdb..dsdb + 4].copy_from_slice(&2u32.to_be_bytes()); // root block ID = 2
+    buf[dsdb + 4..dsdb + 8].copy_from_slice(&0u32.to_be_bytes()); // tree height (0 = single leaf)
+    buf[dsdb + 8..dsdb + 12].copy_from_slice(&(items.len() as u32).to_be_bytes()); // record count
+    buf[dsdb + 12..dsdb + 16].copy_from_slice(&1u32.to_be_bytes()); // node count
+    buf[dsdb + 16..dsdb + 20].copy_from_slice(&0x1000u32.to_be_bytes()); // B-tree page size
+
+    // Block 2 @ rel 0x0400 (`buf[0x404..]`): leaf node (`P = 0`, `count = items.len()`, records...)
+    let mut leaf = 0x404usize;
+    buf[leaf..leaf + 4].copy_from_slice(&0u32.to_be_bytes()); // P = 0 => leaf node
+    buf[leaf + 4..leaf + 8].copy_from_slice(&(items.len() as u32).to_be_bytes());
+    leaf += 8;
+    for (nm, x, y) in &items {
+        let r = encode_iloc_record(nm, *x, *y);
+        buf[leaf..leaf + r.len()].copy_from_slice(&r);
+        leaf += r.len();
+    }
+
+    // Block 3 @ rel 0x0800 (`buf[0x804..]`): Bud1 allocator directory
+    let mut toc = 0x804usize;
+    buf[toc..toc + 4].copy_from_slice(&4u32.to_be_bytes()); // 4 block addresses (0..=3)
+    buf[toc + 4..toc + 8].copy_from_slice(&0u32.to_be_bytes());
+    toc += 8;
+    // Block address table (256 slots * 4B = 1024B)
+    let addr_b1: u32 = 0x0020 | 5;  // rel 0x0020, 2^5 = 32 B
+    let addr_b2: u32 = 0x0400 | 10; // rel 0x0400, 2^10 = 1024 B
+    let addr_b3: u32 = 0x0800 | 11; // rel 0x0800, 2^11 = 2048 B
+    buf[toc + 4..toc + 8].copy_from_slice(&addr_b1.to_be_bytes()); // ID 1
+    buf[toc + 8..toc + 12].copy_from_slice(&addr_b2.to_be_bytes()); // ID 2
+    buf[toc + 12..toc + 16].copy_from_slice(&addr_b3.to_be_bytes()); // ID 3
+    toc += 256 * 4;
+    // Directory TOC: 1 entry `"DSDB"` -> block ID 1
+    buf[toc..toc + 4].copy_from_slice(&1u32.to_be_bytes());
+    buf[toc + 4] = 4;
+    buf[toc + 5..toc + 9].copy_from_slice(b"DSDB");
+    buf[toc + 9..toc + 13].copy_from_slice(&1u32.to_be_bytes());
+    toc += 13;
+    // 32 free-list buckets (each count = 0 for compact read-only image)
+    for _ in 0..32 {
+        buf[toc..toc + 4].copy_from_slice(&0u32.to_be_bytes());
+        toc += 4;
+    }
+    buf
 }
 
 struct VfsNode {
@@ -409,6 +499,7 @@ struct FileExtent {
     sector_count: usize,
     host_path: PathBuf,
     size: u64,
+    in_memory_bytes: Option<Vec<u8>>,
     #[cfg(any(unix, windows))]
     cached_file: OnceLock<File>,
 }
@@ -416,6 +507,16 @@ struct FileExtent {
 impl FileExtent {
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), String> {
         if dst.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref mem) = self.in_memory_bytes {
+            let s = (offset as usize).min(mem.len());
+            let e = (s + dst.len()).min(mem.len());
+            let n = e - s;
+            dst[..n].copy_from_slice(&mem[s..e]);
+            if n < dst.len() {
+                dst[n..].fill(0);
+            }
             return Ok(());
         }
         #[cfg(unix)]
@@ -724,6 +825,7 @@ fn build_rockridge_virtual_image(cfg: &DmgPackConfig) -> Result<RockRidgeVirtual
                     kind: NodeKind::File {
                         host_path: entry_path,
                         size: sz,
+                        in_memory_bytes: None,
                     },
                     mode: S_IFREG | perm,
                     inode: alloc_inode(),
@@ -836,6 +938,34 @@ fn build_rockridge_virtual_image(cfg: &DmgPackConfig) -> Result<RockRidgeVirtual
             planned_records: Vec::new(),
         });
         arena[cur].children.push(sid);
+    }
+
+    // Inject pure-Rust Finder `.DS_Store` icon layout (`<App>.app` @ (160,200), `Applications` @ (480,200))
+    if cfg.include_applications_symlink
+        && !arena[0].children.iter().any(|&cid| arena[cid].name == ".DS_Store")
+    {
+        let ds_bytes = synthesize_dmg_ds_store_bytes(&bundle_name);
+        let ds_sz = ds_bytes.len() as u64;
+        total_payload_bytes += ds_sz;
+        let ds_id = arena.len();
+        arena.push(VfsNode {
+            name: ".DS_Store".to_string(),
+            kind: NodeKind::File {
+                host_path: PathBuf::new(),
+                size: ds_sz,
+                in_memory_bytes: Some(ds_bytes),
+            },
+            mode: S_IFREG | 0o644,
+            inode: alloc_inode(),
+            iso_id: Vec::new(),
+            parent: Some(0),
+            children: Vec::new(),
+            dir_sector_count: 0,
+            extent_lba: 0,
+            path_table_index: 0,
+            planned_records: Vec::new(),
+        });
+        arena[0].children.push(ds_id);
     }
 
     // Two-pass Rock Ridge layout planning
@@ -998,10 +1128,14 @@ fn build_rockridge_virtual_image(cfg: &DmgPackConfig) -> Result<RockRidgeVirtual
     let mut file_extents: Vec<FileExtent> = Vec::with_capacity(files_ordered.len());
     for &f_idx in &files_ordered {
         let file_info = match arena[f_idx].kind {
-            NodeKind::File { ref host_path, size } => Some((host_path.clone(), size)),
+            NodeKind::File {
+                ref host_path,
+                size,
+                ref in_memory_bytes,
+            } => Some((host_path.clone(), size, in_memory_bytes.clone())),
             _ => None,
         };
-        if let Some((hp, size)) = file_info {
+        if let Some((hp, size, mem_opt)) = file_info {
             if size > 0 {
                 let secs = size.div_ceil(ISO_SECTOR_SIZE as u64) as u32;
                 arena[f_idx].extent_lba = cur_lba;
@@ -1010,6 +1144,7 @@ fn build_rockridge_virtual_image(cfg: &DmgPackConfig) -> Result<RockRidgeVirtual
                     sector_count: secs as usize,
                     host_path: hp,
                     size,
+                    in_memory_bytes: mem_opt,
                     #[cfg(any(unix, windows))]
                     cached_file: OnceLock::new(),
                 });

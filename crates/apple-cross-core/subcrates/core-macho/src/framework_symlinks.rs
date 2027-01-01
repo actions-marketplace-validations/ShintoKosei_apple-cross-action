@@ -24,6 +24,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
 use walkdir::WalkDir;
 
 const STANDARD_FRAMEWORK_TOP_ENTRIES: &[&str] = &[
@@ -117,8 +118,7 @@ pub fn scan_framework_symlinks(root: &Path) -> Result<FrameworkSymlinksReport, S
     }
 
     let mut fw_dirs: Vec<PathBuf> = Vec::new();
-    for ent in WalkDir::new(root).follow_links(false).into_iter() {
-        let Ok(e) = ent else { continue };
+    for e in crate::constants::safe_walk_dir(root, false) {
         if !e.file_type().is_dir() || e.file_type().is_symlink() {
             continue;
         }
@@ -382,12 +382,10 @@ pub fn run_zip_pack(cfg: &ZipPackConfig) -> Result<ZipPackReport, String> {
     }
 
     let mut walk_entries: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
-    for ent in WalkDir::new(&cfg.input)
-        .min_depth(1)
-        .follow_links(false)
-        .into_iter()
-    {
-        let Ok(e) = ent else { continue };
+    for e in crate::constants::safe_walk_dir(&cfg.input, false) {
+        if e.depth() == 0 {
+            continue;
+        }
         let p = e.into_path();
         let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;

@@ -247,6 +247,23 @@ def parse_pbxproj(content: str | bytes) -> dict[str, Any]:
             raise XcodeprojBuildError("XML project.pbxproj root is not a dictionary")
         return data
 
+    if len(raw) >= 4096:
+        try:
+            import tempfile as _tempfile
+            from src.rust_core import run_rust_pbxproj_parse
+
+            with _tempfile.NamedTemporaryFile("w", suffix=".pbxproj", encoding="utf-8", delete=False) as tf:
+                tf.write(raw)
+                tmp_pbx = Path(tf.name)
+            try:
+                rust_parsed = run_rust_pbxproj_parse(tmp_pbx, mode="pbxproj")
+                if isinstance(rust_parsed, dict):
+                    return rust_parsed
+            finally:
+                tmp_pbx.unlink(missing_ok=True)
+        except Exception:
+            pass
+
     parser = _OpenStepParser(raw)
     result = parser.parse_value()
     if not isinstance(result, dict):
@@ -1066,6 +1083,8 @@ def _resolve_build_config(
                     changed = True
         if not changed:
             break
+    merged.setdefault("ENABLE_ON_DEMAND_RESOURCES", "NO")
+    merged.setdefault("STRINGS_FILE_INPUT_ENCODING", "UTF-8")
     return merged
 
 

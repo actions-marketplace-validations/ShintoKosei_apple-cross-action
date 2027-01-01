@@ -1,0 +1,117 @@
+name: "Build 24-Language Polyglot Apple Apps (.dmg / .pkg / .ipa)"
+author: "ShintoKosei"
+description: "Compile 16 polyglot tiers (MoonBit, Nim, V, Odin, D/Crystal, Lua, mruby, PHP, Scala, Wasm2C, Elixir, Haskell, Pascal, OCaml, Scheme, Fortran)."
+
+inputs:
+  lang:
+    description: "Target language pipeline: 'moonbit', 'nim', 'odin', 'lua', 'mruby', 'scala', 'elixir', 'haskell', 'ocaml', or 'fortran'."
+    required: true
+  project-dir:
+    description: "Path to the project root directory."
+    required: false
+    default: "."
+  sources:
+    description: "Optional comma-separated source, bitcode (.bc/.ll), object (.o), .love, .jar, or .beam file paths."
+    required: false
+    default: ""
+  nif-sources:
+    description: "Optional comma-separated C/Rust NIF source files for Elixir/Erlang BEAM releases."
+    required: false
+    default: ""
+  erts-dir:
+    description: "Optional pre-staged Darwin ERTS directory for Elixir/Erlang Mix Release packaging."
+    required: false
+    default: ""
+  main-class:
+    description: "Optional JVM main class name for Scala 3 / Clojure / JVM packaging."
+    required: false
+    default: ""
+  app-name:
+    description: "Application or framework bundle name."
+    required: false
+    default: "PolyglotApp"
+  bundle-id:
+    description: "CFBundleIdentifier used for pure-Rust ad-hoc or certificate codesigning."
+    required: false
+    default: "org.applecross.polyglot"
+  version:
+    description: "Bundle marketing version string."
+    required: false
+    default: "1.0.0"
+  platform:
+    description: "Target Apple OS: 'macos' or 'ios'."
+    required: false
+    default: "macos"
+  arch:
+    description: "Target CPU slice: 'arm64', 'x86_64', or 'universal' (default 'universal' on macOS, 'arm64' on iOS)."
+    required: false
+    default: ""
+  output-format:
+    description: "Deliverable format: 'dmg', 'pkg', 'ipa', 'dylib', 'framework', or 'macho'."
+    required: false
+    default: ""
+  sdk-root:
+    description: "Optional Apple SDK root directory (e.g. for Fortran/Julia -framework Accelerate linking)."
+    required: false
+    default: ""
+  output-dir:
+    description: "Directory where built .dmg / .pkg / .ipa / .framework deliverables are written."
+    required: false
+    default: "dist-polyglot"
+  strict-real-project:
+    description: "Fail closed if real upstream compiled sources/artifacts are missing (forbids synthetic fallback during release gates)."
+    required: false
+    default: "false"
+  min-artifact-bytes:
+    description: "Optional anti-stub minimum artifact byte floor (e.g. '16384')."
+    required: false
+    default: "0"
+  extra-frameworks:
+    description: "Optional comma-separated Apple frameworks to link when SDKROOT is present (e.g. 'Cocoa,Metal,Accelerate')."
+    required: false
+    default: ""
+  extra-libs:
+    description: "Optional comma-separated SDK dylibs/tbds to link (e.g. 'iconv,ffi,c++')."
+    required: false
+    default: ""
+  gpu-backend:
+    description: "GPU/NPU/TPU acceleration backend for multi-TU Mega-Batch & GPU ld -r prelink: 'auto', 'xpu', 'ascend', 'vulkan', 'metal', 'cuda', 'cpu', or 'off'."
+    required: false
+    default: "auto"
+  obfuscate:
+    description: "Apple Mach-O hardening & obfuscation level: 'none', 'lite', or 'hardened' (enables -fvisibility=hidden, local symbol scrub, and pre-codesign __DATA,__enc_vault stream cipher)."
+    required: false
+    default: ""
+  pass-plugin:
+    description: "Optional path to an LLVM 19 New Pass Manager obfuscator plugin (.so / .dylib) forwarded via -fpass-plugin and opt -load-pass-plugin."
+    required: false
+    default: ""
+  verify-output:
+    description: "Run pure-Rust 8-gate verify-artifact audit on generated deliverables."
+    required: false
+    default: "true"
+
+outputs:
+  artifact-path:
+    description: "Path to the signed and verified deliverable (.dmg, .pkg, .ipa, .dylib, or .framework)."
+  artifact-bytes:
+    description: "Byte size of the generated deliverable."
+  pipeline-kind:
+    description: "Executed compiler/runtime pipeline identifier."
+  tier-wave:
+    description: "Adaptation wave ('1' fast C99/LLVM/bytecode plug-in, '2' high-pain runtime swap)."
+  zero-lld-direct-linked:
+    description: "'true' when linked 100% in memory via Zero-lld Direct Linker."
+  hardened-jit-entitlements:
+    description: "'true' when Apple Silicon JIT Hardened Runtime entitlements were embedded (e.g. BEAM BeamAsm)."
+  gpu-backend-used:
+    description: "Resolved GPU/NPU/TPU/SIMD compilation backend ('xpu-tensor-int8-gemm', 'ascend-cann-aicore', 'linux-vulkan', 'macos-metal-uma', 'cpu-simd', or 'serial-off')."
+  obfuscation-mode:
+    description: "Applied Apple Mach-O hardening/obfuscation mode ('none', 'lite', or 'hardened')."
+  encrypted-section-bytes:
+    description: "Number of bytes encrypted post-link / pre-codesign inside Mach-O __DATA,__enc_vault sections."
+
+runs:
+  using: "node24"
+  main: "../../dist/build-polyglot-main.mjs"
+  post: "../../dist/post.mjs"

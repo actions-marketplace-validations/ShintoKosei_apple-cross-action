@@ -42,6 +42,7 @@ from src.common import (
     which_linux_tool,
 )
 from src.host_adapter import detect_host_environment, is_flat_sdk_requested
+from src.ios_scene_bridge import BRIDGE_CLASS_NAME, IOS_SCENE_BRIDGE_OBJC_SRC
 from src.macho_align import align_bundle_machos, align_macho64_linkedit_stroff_file
 from src.package_ios import package_ios
 from src.package_macos import SigningConfig, package_macos
@@ -381,17 +382,103 @@ def _infer_godot_project_metadata(
     *,
     app_name: str = "",
     bundle_id: str = "",
-) -> dict[str, str]:
+) -> dict[str, Any]:
     proj_godot = project_dir / "project.godot"
     name = ""
+    orientation = -1
+    mobile_renderer = ""
+    ios_rd_driver = ""
     if proj_godot.is_file():
         raw = proj_godot.read_text(encoding="utf-8", errors="replace")
         m = re.search(r'(?m)^config/name\s*=\s*"([^"]+)"', raw)
         if m:
             name = m.group(1).strip()
-    eff_name = app_name.strip() or re.sub(r"[^A-Za-z0-9_.\-]+", "", name) or project_dir.name or "GodotGame"
+        m_ori = re.search(r"(?m)^window/handheld/orientation\s*=\s*(\d+)", raw)
+        if m_ori:
+            orientation = int(m_ori.group(1))
+        m_rend = re.search(r'(?m)^renderer/rendering_method\.mobile\s*=\s*"([^"]+)"', raw)
+        if m_rend:
+            mobile_renderer = m_rend.group(1).strip().lower()
+        m_drv = re.search(r'(?m)^rendering_device/driver\.ios\s*=\s*"([^"]+)"', raw)
+        if m_drv:
+            ios_rd_driver = m_drv.group(1).strip().lower()
+    raw_stem = app_name.strip() or name or project_dir.name or "GodotGame"
+    eff_name = re.sub(r"[^A-Za-z0-9_.\-]+", "", raw_stem) or "GodotGame"
     eff_bid = bundle_id.strip() or f"org.godotengine.{re.sub(r'[^A-Za-z0-9]+', '', eff_name.lower()) or 'game'}"
-    return {"app_name": eff_name, "display_name": app_name.strip() or name or eff_name, "bundle_id": eff_bid}
+    return {
+        "app_name": eff_name,
+        "display_name": app_name.strip() or name or eff_name,
+        "bundle_id": eff_bid,
+        "orientation": orientation,
+        "mobile_renderer": mobile_renderer,
+        "ios_rd_driver": ios_rd_driver,
+    }
+
+
+def ensure_godot_ios_export_preset(
+    project_dir: Path,
+    *,
+    preset_name: str = "iOS",
+    bundle_id: str = "org.godotengine.game",
+) -> Path | None:
+    """Synthesize a temporary `export_presets.cfg` when an upstream Godot demo repo omits one (F50)."""
+    cfg_path = project_dir / "export_presets.cfg"
+    if cfg_path.is_file():
+        txt = cfg_path.read_text(encoding="utf-8", errors="replace")
+        if f'name="{preset_name}"' in txt:
+            return None
+        return None
+    preset_body = (
+        '[preset.0]\n\n'
+        f'name="{preset_name}"\n'
+        'platform="iOS"\n'
+        'runnable=true\n'
+        'dedicated_server=false\n'
+        'custom_features=""\n'
+        'export_filter="all_resources"\n'
+        'include_filter=""\n'
+        'exclude_filter=""\n'
+        'export_path=""\n'
+        'encryption_include_filters=""\n'
+        'encryption_exclude_filters=""\n'
+        'encrypt_pck=false\n'
+        'encrypt_directory=false\n\n'
+        '[preset.0.options]\n\n'
+        f'application/bundle_identifier="{bundle_id}"\n'
+        'architectures/arm64=true\n'
+    )
+    cfg_path.write_text(preset_body, encoding="utf-8", newline="\n")
+    return cfg_path
+
+
+def build_godot_ios_info_plist_extras(meta: Mapping[str, Any]) -> dict[str, object]:
+    """Build iOS fullscreen & handheld orientation Info.plist keys matching `project.godot` (F50)."""
+    ori = int(meta.get("orientation", -1))
+    if ori == 1:
+        orientations = ["UIInterfaceOrientationPortrait"]
+    elif ori in (0, 2, 4):
+        orientations = [
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ]
+    elif ori == 3:
+        orientations = [
+            "UIInterfaceOrientationPortrait",
+            "UIInterfaceOrientationPortraitUpsideDown",
+        ]
+    else:
+        orientations = [
+            "UIInterfaceOrientationPortrait",
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ]
+    return {
+        "UIRequiresFullScreen": True,
+        "UIStatusBarHidden": True,
+        "UIViewControllerBasedStatusBarAppearance": False,
+        "UISupportedInterfaceOrientations": orientations,
+        "UISupportedInterfaceOrientations~ipad": orientations,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -544,6 +631,7 @@ def build_godot_ios_link_command(
     min_ios_version: str = "16.0",
     ios_sdk_path: Path | None = None,
     linker_bin: str = "",
+    extra_objs: Sequence[Path] = (),
 ) -> tuple[list[str], Path | None]:
     """Build the `ios-arm64-clang++` + `ld64.lld` link command linking `libgodot` + `MoltenVK`."""
     mvk_slice = resolve_xcframework_slice(moltenvk_xcframework, platform="ios", arch="arm64", simulator=False)
@@ -566,6 +654,7 @@ def build_godot_ios_link_command(
             "-fobjc-arc",
             "-Wl,-rpath,@executable_path/Frameworks",
             str(bridge_obj),
+            *[str(o) for o in extra_objs],
             str(godot_static_lib),
         ]
     )
@@ -656,20 +745,42 @@ def build_godot_ios(
             raise FileNotFoundError(f"Godot .pck file not found: {src_pck}")
         shutil.copy2(src_pck, staged_pck)
     else:
-        log_info(f"Running headless Godot {tc.version} iOS .pck export ({preset_name})...")
-        run_cmd(
-            [
-                str(tc.cli_bin),
-                "--headless",
-                "--path",
-                str(proj),
-                "--export-pack",
-                preset_name,
-                str(staged_pck),
-            ]
+        synth_preset = ensure_godot_ios_export_preset(
+            proj, preset_name=preset_name, bundle_id=str(meta["bundle_id"])
         )
+        try:
+            log_info(f"Running headless Godot {tc.version} iOS .pck export ({preset_name})...")
+            run_cmd(
+                [
+                    str(tc.cli_bin),
+                    "--headless",
+                    "--path",
+                    str(proj),
+                    "--export-pack",
+                    preset_name,
+                    str(staged_pck),
+                ]
+            )
+        finally:
+            if synth_preset is not None:
+                synth_preset.unlink(missing_ok=True)
         if not staged_pck.is_file():
             raise GodotAppleBuildError(f"Godot headless --export-pack did not emit {staged_pck}")
+
+    # F50: Godot 4.4+ ships a native Apple Metal RenderingDevice driver (`driver.ios="metal"`).
+    # Defaulting to native Metal when `project.godot` does not pin `driver.ios="vulkan"` or
+    # `gl_compatibility` avoids MoltenVK swapchain freezes on virtual GPUs (`reims-vgpu`) and
+    # eliminates Vulkan-to-Metal translation overhead on physical Apple A/M-series GPUs.
+    if (
+        meta.get("mobile_renderer") != "gl_compatibility"
+        and not str(meta.get("ios_rd_driver") or "").strip()
+        and not (proj / "override.cfg").is_file()
+    ):
+        (res_stage / "override.cfg").write_text(
+            '[rendering]\n\nrendering_device/driver.ios="metal"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
 
     # 2. Extract libgodot.ios.template_release.arm64.a & MoltenVK.xcframework from export_templates.tpz
     extracted = extract_ios_artifacts_from_tpz(tc.templates_tpz, wd / "ios-libs", debug=debug)
@@ -702,6 +813,22 @@ def build_godot_ios(
     compile_cmd.extend(["-ObjC++", "-fobjc-arc", "-std=c++17", "-O2", "-c", str(bridge_mm), "-o", str(bridge_obj)])
     run_cmd(compile_cmd)
 
+    extra_link_objs: list[Path] = []
+    if not is_wrapped:
+        # F50: When compiling with raw `clang++` on Termux / HarmonyOS 7 (outside `ios-arm64-clang++`),
+        # explicitly compile `__AppleCrossSceneBridgeDelegate` so `DisplayServerIOS` always receives
+        # F28/F38/F42/F50 `UIWindowScene` & `CAMetalLayer` drawable handoff.
+        sb_m = wd / "apple_cross_scene_bridge.m"
+        sb_m.write_text(IOS_SCENE_BRIDGE_OBJC_SRC, encoding="utf-8", newline="\n")
+        sb_o = wd / "apple_cross_scene_bridge.o"
+        sb_cmd = [clangxx, "-target", f"arm64-apple-ios{min_ios_version}"]
+        if ios_sdk is not None:
+            sb_cmd.extend(["-isysroot", str(ios_sdk)])
+        sb_cmd.extend(["-ObjC", "-fobjc-arc", "-O2", "-c", str(sb_m), "-o", str(sb_o)])
+        run_cmd(sb_cmd)
+        if sb_o.is_file():
+            extra_link_objs.append(sb_o)
+
     app_bin = wd / meta["app_name"]
     link_cmd, embed_mvk = build_godot_ios_link_command(
         clangxx=clangxx,
@@ -711,6 +838,7 @@ def build_godot_ios(
         output_binary=app_bin,
         min_ios_version=min_ios_version,
         ios_sdk_path=ios_sdk,
+        extra_objs=extra_link_objs,
     )
     run_cmd(link_cmd)
     ensure_executable([app_bin])
@@ -733,6 +861,8 @@ def build_godot_ios(
         icon_path=eff_icon,
         resources_dir=str(res_stage),
         frameworks_dir=str(embed_mvk) if embed_mvk is not None else "",
+        scene_delegate_class=BRIDGE_CLASS_NAME,
+        extra_info_plist_keys=build_godot_ios_info_plist_extras(meta),
         strip_symbols=strip_symbols,
         codesign_identity=codesign_identity,
         p12_file=p12_file,

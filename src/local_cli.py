@@ -1879,6 +1879,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_unity = sub.add_parser("build-unity-apple", help="Build/sign Unity StandaloneOSX .dmg or Unity-iPhone IL2CPP .ipa (via src.unity_apple_builder).")
     p_unity.set_defaults(handler=_lazy_run("src.unity_apple_builder"))
 
+    p_lr = sub.add_parser("build-lean-rust", help="Build decoupled Lean 4, #![no_std] SIMD Rust, or fused Lean+Rust (via src.lean_rust_action).")
+    p_lr.set_defaults(handler=_lazy_run("src.lean_rust_action"))
+
+    p_poly = sub.add_parser("build-polyglot", help="Build 30-language polyglot Apple apps + Wasm2C AOT (via src.polyglot_apple_builder).")
+    p_poly.set_defaults(handler=_lazy_run("src.polyglot_apple_builder"))
+
+    p_vpoly = sub.add_parser("verify-polyglot-oss", help="Clone, compile, and 8-gate verify real upstream open-source projects across all 16 polyglot tiers.")
+    p_vpoly.add_argument("vpoly_args", nargs=argparse.REMAINDER)
+    p_vpoly.set_defaults(handler=lambda ns: int(importlib.import_module("src.verify_polyglot_real_projects").main(list(getattr(ns, "vpoly_args", []) or []))))
+
     p_godot = sub.add_parser("build-godot-apple", help="Build Godot 4 macOS Universal .dmg or iOS .ipa (via src.godot_apple_builder).")
     p_godot.set_defaults(handler=_lazy_run("src.godot_apple_builder"))
 

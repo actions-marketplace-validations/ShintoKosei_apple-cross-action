@@ -1,0 +1,6 @@
+name = "apple-cross-formal"
+version = "3.0.0"
+defaultTargets = ["VerifiedBackend"]
+
+[[lean_lib]]
+name = "VerifiedBackend"

@@ -32,6 +32,7 @@ use std::time::Instant;
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
 const CPU_SUBTYPE_ARM64E: u32 = 2;
 const MH_OBJECT: u32 = 0x1;
 const MH_SUBSECTIONS_VIA_SYMBOLS: u32 = 0x2000;
@@ -202,6 +203,8 @@ struct ParsedSymbol {
 struct ParsedObject {
     label: String,
     raw: Vec<u8>,
+    cputype: u32,
+    cpusubtype: u32,
     header_flags: u32,
     build_version: Option<(u32, u32, u32)>, // (platform, minos, sdk)
     linker_options: Vec<Vec<u8>>,           // raw payload after cmd+cmdsize
@@ -323,12 +326,12 @@ fn parse_single_macho_object(label: String, raw: Vec<u8>) -> Result<ParsedObject
     }
     let cputype = rd_u32(&raw, 4)?;
     let cpusubtype = rd_u32(&raw, 8)? & 0x00FF_FFFF;
-    if cputype != CPU_TYPE_ARM64 {
+    if cputype != CPU_TYPE_ARM64 && cputype != CPU_TYPE_X86_64 {
         return Err(format!(
-            "{label}: expected CPU_TYPE_ARM64 (0x0100000C), got 0x{cputype:08X}"
+            "{label}: expected CPU_TYPE_ARM64 or CPU_TYPE_X86_64, got 0x{cputype:08X}"
         ));
     }
-    if cpusubtype == CPU_SUBTYPE_ARM64E {
+    if cputype == CPU_TYPE_ARM64 && cpusubtype == CPU_SUBTYPE_ARM64E {
         return Err(format!(
             "{label}: arm64e PAC authenticated relocations are not supported by arm64 gpu-prelink"
         ));
@@ -459,6 +462,8 @@ fn parse_single_macho_object(label: String, raw: Vec<u8>) -> Result<ParsedObject
     Ok(ParsedObject {
         label,
         raw,
+        cputype,
+        cpusubtype,
         header_flags,
         build_version,
         linker_options,
@@ -578,10 +583,17 @@ pub fn gpu_prelink_macho_objects_in_memory(
     // -----------------------------------------------------------------------
     let t_parse = Instant::now();
     #[cfg(not(target_arch = "wasm32"))]
-    let parsed_res: Result<Vec<ParsedObject>, String> = raw_objects
-        .par_iter()
-        .map(|(lbl, bytes)| parse_single_macho_object(lbl.clone(), bytes.clone()))
-        .collect();
+    let parsed_res: Result<Vec<ParsedObject>, String> = if raw_objects.len() <= 4 && input_total_bytes < 262_144 {
+        raw_objects
+            .iter()
+            .map(|(lbl, bytes)| parse_single_macho_object(lbl.clone(), bytes.clone()))
+            .collect()
+    } else {
+        raw_objects
+            .par_iter()
+            .map(|(lbl, bytes)| parse_single_macho_object(lbl.clone(), bytes.clone()))
+            .collect()
+    };
     #[cfg(target_arch = "wasm32")]
     let parsed_res: Result<Vec<ParsedObject>, String> = raw_objects
         .iter()
@@ -1124,7 +1136,19 @@ pub fn gpu_prelink_macho_objects_in_memory(
     // Ensure any `r_extern == 0` `ADDEND` exceeding 24-bit signed range on large >8 MiB `__cstring`
     // can allocate a canonical local symbol before we freeze `nlocal`!
     // (Pre-scan `ADDEND` relocs targeting `DeduplicatedCstrings` > 8 MiB)
+    let target_cputype = objs[0].cputype;
+    let target_cpusubtype = objs[0].cpusubtype;
+    for obj in &objs {
+        if obj.cputype != target_cputype {
+            return Err(format!(
+                "Cannot prelink mixed CPU architectures in single thin MH_OBJECT ({}: 0x{:08X} vs 0x{:08X})",
+                obj.label, obj.cputype, target_cputype
+            ));
+        }
+    }
+
     let mut oversized_addend_upgrades: HashMap<(usize, usize, usize), u32> = HashMap::new();
+    if target_cputype == CPU_TYPE_ARM64 {
     for (f_idx, obj) in objs.iter().enumerate() {
         for (s_idx, sec) in obj.sections.iter().enumerate() {
             for r in 0..sec.nreloc {
@@ -1173,6 +1197,7 @@ pub fn gpu_prelink_macho_objects_in_memory(
                 }
             }
         }
+    }
     }
 
     let n_local = local_syms.len() as u32;
@@ -1252,12 +1277,13 @@ pub fn gpu_prelink_macho_objects_in_memory(
                     let in_r_addr = rd_i32(&obj.raw, roff)? as u32;
                     let in_r_word = rd_u32(&obj.raw, roff + 4)?;
                     let r_sym = (in_r_word & 0x00FF_FFFF) as usize;
+                    let r_pcrel = (in_r_word >> 24) & 0x1;
                     let r_len = (in_r_word >> 25) & 0x3;
                     let r_ext = (in_r_word >> 27) & 0x1;
                     let r_type = (in_r_word >> 28) & 0xF;
 
                     // Handle `ARM64_RELOC_ADDEND` (`r_type == 10`) paired before `r + 1`
-                    if r_type == ARM64_RELOC_ADDEND && r + 1 < sec.nreloc {
+                    if target_cputype == CPU_TYPE_ARM64 && r_type == ARM64_RELOC_ADDEND && r + 1 < sec.nreloc {
                         let next_addr = rd_i32(&obj.raw, roff + 8)? as u32;
                         let next_word = rd_u32(&obj.raw, roff + 12)?;
                         let next_ext = (next_word >> 27) & 0x1;
@@ -1360,6 +1386,51 @@ pub fn gpu_prelink_macho_objects_in_memory(
                             is_64bit: r_len == 3,
                             new_val,
                         });
+                    } else if target_cputype == CPU_TYPE_X86_64
+                        && r_ext == 0
+                        && r_pcrel == 1
+                        && r_len == 2
+                        && r_sym >= 1
+                        && r_sym <= obj.sections.len()
+                    {
+                        // Rebase local PC-relative x86_64 disp32 (`SIGNED`, `BRANCH`, `SIGNED_1/2/4`)
+                        let tgt_s_idx = r_sym - 1;
+                        let in_tgt_sec = &obj.sections[tgt_s_idx];
+                        let &(tgt_m_idx, tgt_slice_off) = &slice_placement[&(f_idx, tgt_s_idx)];
+                        let byte_pos = sec.in_file_off + (in_r_addr as usize);
+                        let old_i32 = rd_i32(&obj.raw, byte_pos)? as i64;
+                        let extra: i64 = match r_type {
+                            6 => 1,
+                            7 => 2,
+                            8 => 4,
+                            _ => 0,
+                        };
+                        let in_next_rip = (sec.in_addr as i64) + (in_r_addr as i64) + 4 + extra;
+                        let in_tgt_addr = in_next_rip + old_i32;
+                        let out_next_rip = (merged_sections[m_idx].out_vmaddr as i64)
+                            + ((slice_off + in_r_addr as usize) as i64)
+                            + 4
+                            + extra;
+                        let out_tgt_addr: i64 = match &merged_sections[tgt_m_idx].payload {
+                            MergedSectionPayload::DeduplicatedCstrings { per_slice_map, .. } => {
+                                let rel = (in_tgt_addr as u64).saturating_sub(in_tgt_sec.in_addr) as usize;
+                                let d_off = per_slice_map[&(f_idx, tgt_s_idx)].remap_offset(rel);
+                                (merged_sections[tgt_m_idx].out_vmaddr + (d_off as u64)) as i64
+                            }
+                            _ => {
+                                let rel = in_tgt_addr - (in_tgt_sec.in_addr as i64);
+                                (merged_sections[tgt_m_idx].out_vmaddr as i64)
+                                    + (tgt_slice_off as i64)
+                                    + rel
+                            }
+                        };
+                        let new_disp32 = (out_tgt_addr - out_next_rip) as i32 as u32 as u64;
+                        inline_patches.push(InlineUnsignedPatch {
+                            merged_sec_idx: m_idx,
+                            out_byte_off: slice_off + (in_r_addr as usize),
+                            is_64bit: false,
+                            new_val: new_disp32,
+                        });
                     }
 
                     gpu_reloc_tasks.push([in_r_addr, in_r_word, slice_off as u32, base_f]);
@@ -1380,7 +1451,7 @@ pub fn gpu_prelink_macho_objects_in_memory(
     let (remapped_relocs, backend_tag) = if gpu_reloc_tasks.is_empty() {
         (
             Vec::new(),
-            GpuEngine::global().select_backend_tag(pref),
+            if matches!(pref, GpuBackendPref::Auto | GpuBackendPref::Cpu) { "cpu-simd" } else { GpuEngine::global().select_backend_tag(pref) },
         )
     } else {
         GpuEngine::global().macho_reloc_remap(&gpu_reloc_tasks, &remap_table, pref)
@@ -1477,8 +1548,8 @@ pub fn gpu_prelink_macho_objects_in_memory(
 
     // 1. Write `mach_header_64`
     out[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
-    out[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
-    out[8..12].copy_from_slice(&0u32.to_le_bytes());
+    out[4..8].copy_from_slice(&target_cputype.to_le_bytes());
+    out[8..12].copy_from_slice(&target_cpusubtype.to_le_bytes());
     out[12..16].copy_from_slice(&MH_OBJECT.to_le_bytes());
     out[16..20].copy_from_slice(&(ncmds as u32).to_le_bytes());
     out[20..24].copy_from_slice(&(sizeofcmds as u32).to_le_bytes());
@@ -1641,6 +1712,34 @@ pub fn gpu_prelink_macho_objects_in_memory(
         output_path: String::new(),
     };
     Ok((out, report))
+}
+
+/// Zero-disk in-memory GPU `MH_OBJECT` / `.a` pre-linker entrypoint used by in-memory direct link
+/// (`gpu_direct_linker::link_macho_executable_in_memory` and `gpu-build-project --direct-link`).
+pub fn run_gpu_prelink_in_memory(
+    named_objects: &[(&str, &[u8])],
+    pref: GpuBackendPref,
+) -> Result<(Vec<u8>, GpuPrelinkReport), String> {
+    if named_objects.is_empty() {
+        return Err("run_gpu_prelink_in_memory requires at least 1 in-memory object".to_string());
+    }
+    let mut unpacked: Vec<(String, Vec<u8>)> = Vec::with_capacity(named_objects.len());
+    let mut total_in_bytes = 0usize;
+    for &(label, bytes) in named_objects {
+        total_in_bytes += bytes.len();
+        if bytes.len() >= 8 && &bytes[..8] == b"!<arch>\n" {
+            extract_ar_members(label, bytes, &mut unpacked)?;
+        } else {
+            unpacked.push((label.to_string(), bytes.to_vec()));
+        }
+    }
+    if unpacked.is_empty() {
+        return Err("No arm64 MH_OBJECT slices found in in-memory inputs".to_string());
+    }
+    let (merged, mut rep) = gpu_prelink_macho_objects_in_memory(&unpacked, pref)?;
+    rep.input_files_count = named_objects.len();
+    rep.input_total_bytes = total_in_bytes;
+    Ok((merged, rep))
 }
 
 pub fn run_gpu_prelink(cfg: &GpuPrelinkConfig) -> Result<GpuPrelinkReport, String> {

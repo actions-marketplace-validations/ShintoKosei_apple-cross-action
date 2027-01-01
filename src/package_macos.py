@@ -822,8 +822,17 @@ def strip_app_bundle_machos(app_bundle: Path) -> int:
 
 def lipo_universal_binary(arm64_bin: Path, x64_bin: Path, output_bin: Path) -> Path:
     """Combine thin arm64 and x86_64 Mach-O binaries into a fat Universal binary via llvm-lipo (descending 21 -> 18)."""
-    lipo_bin = _find_llvm_tool("llvm-lipo", extra_fallbacks=("lipo",))
     output_bin.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from src.rust_core import run_rust_lipo_create
+
+        rep = run_rust_lipo_create([arm64_bin, x64_bin], output_bin)
+        if rep is not None and output_bin.is_file():
+            ensure_executable([output_bin])
+            return output_bin
+    except Exception:
+        pass
+    lipo_bin = _find_llvm_tool("llvm-lipo", extra_fallbacks=("lipo",))
     log_info(f"Creating Universal Mach-O binary via {Path(lipo_bin).name}: {output_bin.name}")
     run_cmd([lipo_bin, "-create", str(arm64_bin), str(x64_bin), "-output", str(output_bin)])
     ensure_executable([output_bin])
@@ -1720,6 +1729,109 @@ def _extract_macho_embedded_info_plist_bundle_id(path: Path) -> str:
     return _extract_macho64_slice_info_plist_bundle_id(raw, 0, len(raw))
 
 
+def _inspect_macho64_slice_existing_codesign(raw: bytes, slice_off: int, slice_size: int) -> tuple[bool, bytes | None]:
+    if slice_off < 0 or slice_size < 32 or slice_off + slice_size > len(raw):
+        return (False, None)
+    magic_le = struct.unpack_from("<I", raw, slice_off)[0]
+    magic_be = struct.unpack_from(">I", raw, slice_off)[0]
+    if magic_le == 0xFEEDFACF:
+        endian = "<"
+    elif magic_be == 0xFEEDFACF:
+        endian = ">"
+    else:
+        return (False, None)
+    ncmds, sizeofcmds = struct.unpack_from(f"{endian}II", raw, slice_off + 16)
+    pos = slice_off + 32
+    end = min(slice_off + slice_size, pos + sizeofcmds)
+    cs_off = 0
+    cs_size = 0
+    for _ in range(ncmds):
+        if pos + 8 > end:
+            break
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", raw, pos)
+        if cmdsize < 8 or pos + cmdsize > end:
+            break
+        if cmd == 0x1D and cmdsize >= 16:
+            cs_off, cs_size = struct.unpack_from(f"{endian}II", raw, pos + 8)
+            break
+        pos += cmdsize
+    if cs_off == 0 or cs_size < 12 or slice_off + cs_off + cs_size > slice_off + slice_size:
+        return (False, None)
+    sb_start = slice_off + cs_off
+    sb_magic, sb_len, sb_count = struct.unpack_from(">III", raw, sb_start)
+    if sb_magic != 0xFADE0CC0 or sb_count > 64:
+        return (False, None)
+    sb_end = min(slice_off + cs_off + cs_size, sb_start + sb_len)
+    if sb_start + 12 + sb_count * 8 > sb_end:
+        return (False, None)
+    has_runtime = False
+    ent_bytes: bytes | None = None
+    for idx in range(sb_count):
+        slot, boff = struct.unpack_from(">II", raw, sb_start + 12 + idx * 8)
+        bpos = sb_start + boff
+        if bpos + 8 > sb_end:
+            continue
+        bmagic, blen = struct.unpack_from(">II", raw, bpos)
+        if blen < 8 or bpos + blen > sb_end:
+            continue
+        if (slot == 0 or 0x1000 <= slot <= 0x1006) and bmagic == 0xFADE0C02 and blen >= 44:
+            flags = struct.unpack_from(">I", raw, bpos + 12)[0]
+            if flags & 0x00010000:
+                has_runtime = True
+        elif slot == 5 and bmagic == 0xFADE7171 and blen > 8:
+            payload = raw[bpos + 8 : bpos + blen].rstrip(b"\x00")
+            if payload.strip():
+                ent_bytes = payload
+    return (has_runtime, ent_bytes)
+
+
+def _inspect_target_existing_codesign(target: Path) -> tuple[bool, bytes | None]:
+    """Inspect an existing Mach-O file or bundle main executable for CS_RUNTIME & XML entitlements."""
+    bin_p: Path | None = None
+    if target.is_file() and not target.is_symlink():
+        bin_p = target
+    elif target.is_dir():
+        bin_p = _resolve_bundle_main_binary(target)
+        if bin_p is None and target.suffix.lower() == ".framework":
+            stem = target.stem
+            for cand in (target / "Versions" / "A" / stem, target / stem):
+                if cand.is_file() and not cand.is_symlink() and is_macho_file(cand):
+                    bin_p = cand
+                    break
+        if bin_p is None:
+            flat_cand = target / target.stem
+            if flat_cand.is_file() and not flat_cand.is_symlink() and is_macho_file(flat_cand):
+                bin_p = flat_cand
+    if bin_p is None:
+        return (False, None)
+    try:
+        raw = bin_p.read_bytes()
+    except OSError:
+        return (False, None)
+    if len(raw) < 32:
+        return (False, None)
+    magic_be = struct.unpack_from(">I", raw, 0)[0]
+    if magic_be == 0xCAFEBABE:
+        nfat = struct.unpack_from(">I", raw, 4)[0]
+        if 0 < nfat <= 32 and 8 + nfat * 20 <= len(raw):
+            for i in range(nfat):
+                _ct, _cst, s_off, s_sz, _al = struct.unpack_from(">IIIII", raw, 8 + i * 20)
+                hr, ent = _inspect_macho64_slice_existing_codesign(raw, s_off, s_sz)
+                if hr or ent is not None:
+                    return (hr, ent)
+        return (False, None)
+    if magic_be == 0xCAFEBABF:
+        nfat = struct.unpack_from(">I", raw, 4)[0]
+        if 0 < nfat <= 32 and 8 + nfat * 32 <= len(raw):
+            for i in range(nfat):
+                _ct, _cst, s_off, s_sz, _al, _res = struct.unpack_from(">IIQQII", raw, 8 + i * 32)
+                hr, ent = _inspect_macho64_slice_existing_codesign(raw, s_off, s_sz)
+                if hr or ent is not None:
+                    return (hr, ent)
+        return (False, None)
+    return _inspect_macho64_slice_existing_codesign(raw, 0, len(raw))
+
+
 def _apply_bundle_root_overlay(bundle_dir: Path, overlay_dir: str | Path) -> list[Path]:
     """Merge an overlay directory (e.g. Contents/Helpers, Contents/Library/LaunchDaemons, Contents/PlugIns) into bundle_dir."""
     raw = str(overlay_dir or "").strip()
@@ -1811,7 +1923,7 @@ def sign_app_bundle(
 
     resolved_root = app_bundle.resolve()
     try:
-        for target in targets:
+        for target_idx, target in enumerate(targets):
             resolved_target = target.resolve()
             is_root_bundle = resolved_target == resolved_root
             is_entitleable = target.is_dir() and target.suffix.lower() in (".app", ".xpc", ".appex")
@@ -1820,6 +1932,7 @@ def sign_app_bundle(
                 and target.is_file()
                 and (target.name in _ELECTRON_HELPER_EXE_NAMES or target.parent.name == "Helpers")
             )
+            existing_has_runtime, existing_ent_bytes = _inspect_target_existing_codesign(target)
             effective_ent: Path | None = None
             if is_root_bundle:
                 if cfg.entitlements_path.strip() and is_entitleable:
@@ -1846,6 +1959,16 @@ def sign_app_bundle(
             elif electron_ent_path is not None and is_electron_helper_exe:
                 effective_ent = electron_ent_path
 
+            if effective_ent is None and existing_ent_bytes is not None:
+                effective_ent = _write_secret_file(
+                    secrets_dir / f"preserved-{target_idx}.entitlements",
+                    existing_ent_bytes,
+                )
+
+            effective_hardened_runtime = existing_has_runtime or (
+                electron_ent_path is not None and effective_ent == electron_ent_path
+            )
+
             embedded_bid = _extract_macho_embedded_info_plist_bundle_id(target) if target.is_file() else ""
 
             if allow_rust_adhoc:
@@ -1853,7 +1976,7 @@ def sign_app_bundle(
                     target,
                     identifier=embedded_bid,
                     entitlements_xml_file=str(effective_ent) if effective_ent is not None else "",
-                    hardened_runtime=False,
+                    hardened_runtime=effective_hardened_runtime,
                     deep=False,
                 )
                 if rust_res is not None:
@@ -1879,6 +2002,8 @@ def sign_app_bundle(
                         "runtime",
                     ]
                 )
+            elif existing_has_runtime:
+                cmd.extend(["--code-signature-flags", "runtime"])
 
             if embedded_bid:
                 cmd.extend(["--binary-identifier", embedded_bid])
@@ -2778,13 +2903,24 @@ def package_macos(
                         align_macho64_linkedit_stroff_file(bin_p)
                         if ensure_macho64_codesig_headerpad(bin_p):
                             log_info(f"Reclaimed Mach-O header padding for LC_CODE_SIGNATURE: {bin_p.name}")
+                        cli_has_runtime, cli_ent_bytes = _inspect_target_existing_codesign(bin_p)
+                        cli_preserved_ent: Path | None = None
+                        if not cfg.entitlements_path.strip() and cli_ent_bytes is not None:
+                            cli_preserved_ent = _write_secret_file(
+                                secrets_dir / f"preserved-cli-{bin_p.name}.entitlements",
+                                cli_ent_bytes,
+                            )
                         signed_via_rust = False
                         if allow_rust_adhoc:
-                            ent_arg = str(Path(cfg.entitlements_path).resolve()) if cfg.entitlements_path.strip() else ""
+                            ent_arg = (
+                                str(Path(cfg.entitlements_path).resolve())
+                                if cfg.entitlements_path.strip()
+                                else (str(cli_preserved_ent) if cli_preserved_ent is not None else "")
+                            )
                             rust_res = run_rust_codesign_adhoc(
                                 bin_p,
                                 entitlements_xml_file=ent_arg,
-                                hardened_runtime=False,
+                                hardened_runtime=cli_has_runtime,
                                 deep=False,
                             )
                             if rust_res is not None:

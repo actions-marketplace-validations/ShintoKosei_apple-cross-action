@@ -105,7 +105,7 @@ mod native {
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     struct CachedObjEntry {
@@ -549,7 +549,22 @@ mod native {
                 return 1;
             }
         };
-        let _ = listener.set_nonblocking(true);
+        // P1 Power Fix: Keep `TcpListener` in kernel-blocking `accept()` mode (`0.0 Hz` idle CPU wakeups,
+        // replacing the legacy `500 Hz` `2 ms` `WouldBlock` polling loop!) and run a zero-tick `Condvar`
+        // watchdog that hibernates GPU VRAM/UMA arenas after `gpu_hibernate_sec` (`15s` mobile/battery,
+        // `45s` AC desktop) and self-pokes `127.0.0.1:port` on idle shutdown!
+        let _ = listener.set_nonblocking(false);
+        let (power_profile, default_hib_sec, auto_idle_sec) =
+            core_macho::gpu_runtime::detect_power_profile();
+        let effective_idle_sec = if idle_timeout_sec == DEFAULT_IDLE_TIMEOUT_SEC {
+            auto_idle_sec
+        } else {
+            idle_timeout_sec
+        };
+        let gpu_hibernate_sec: u64 = std::env::var("APPLE_CROSS_GPU_HIBERNATE_SEC")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(default_hib_sec);
 
         let token = generate_session_token();
         let started_unix_ms = now_unix_ms();
@@ -569,19 +584,62 @@ mod native {
         let cache = Arc::new(Mutex::new(ObjectMemCache::new()));
         let requests_served = Arc::new(AtomicU64::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let gpu_hibernated = Arc::new(AtomicBool::new(false));
         let boot_instant = Instant::now();
-        let mut last_activity = Instant::now();
+        let activity_pair = Arc::new((Mutex::new(Instant::now()), Condvar::new()));
+
+        // Zero-spin `Condvar::wait_timeout` power-gating & idle-reaper thread
+        {
+            let act_cl = Arc::clone(&activity_pair);
+            let stop_cl = Arc::clone(&stop_flag);
+            let hib_cl = Arc::clone(&gpu_hibernated);
+            let poke_addr = SocketAddr::from(([127, 0, 0, 1], port));
+            std::thread::spawn(move || {
+                let (lock, cvar) = &*act_cl;
+                let Ok(mut last_ts) = lock.lock() else {
+                    return;
+                };
+                while !stop_cl.load(Ordering::Relaxed) {
+                    let elapsed = last_ts.elapsed();
+                    if effective_idle_sec > 0 && elapsed >= Duration::from_secs(effective_idle_sec) {
+                        stop_cl.store(true, Ordering::Relaxed);
+                        let _ = TcpStream::connect_timeout(&poke_addr, Duration::from_millis(50));
+                        break;
+                    }
+                    if gpu_hibernate_sec > 0
+                        && !hib_cl.load(Ordering::Relaxed)
+                        && elapsed >= Duration::from_secs(gpu_hibernate_sec)
+                    {
+                        let _ = GpuEngine::global().hibernate_idle_arenas();
+                        hib_cl.store(true, Ordering::Relaxed);
+                    }
+                    let next_wait = if gpu_hibernate_sec > 0 && !hib_cl.load(Ordering::Relaxed) {
+                        Duration::from_secs(gpu_hibernate_sec).saturating_sub(elapsed)
+                    } else if effective_idle_sec > 0 {
+                        Duration::from_secs(effective_idle_sec).saturating_sub(elapsed)
+                    } else {
+                        Duration::from_secs(3600)
+                    };
+                    let wait_dur = next_wait.max(Duration::from_millis(25));
+                    if let Ok((guard, _)) = cvar.wait_timeout(last_ts, wait_dur) {
+                        last_ts = guard;
+                    } else {
+                        break;
+                    }
+                }
+            });
+        }
 
         while !stop_flag.load(Ordering::Relaxed) {
-            if idle_timeout_sec > 0
-                && last_activity.elapsed() > Duration::from_secs(idle_timeout_sec)
-            {
-                break;
-            }
             match listener.accept() {
                 Ok((mut stream, _peer)) => {
-                    last_activity = Instant::now();
-                    let _ = stream.set_nonblocking(false);
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(mut ts) = activity_pair.0.lock() {
+                        *ts = Instant::now();
+                        activity_pair.1.notify_one();
+                    }
                     let _ = stream.set_nodelay(true);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
@@ -591,6 +649,9 @@ mod native {
                     let stop_cl = Arc::clone(&stop_flag);
                     let expected_tok = token.clone();
                     let warm_backend_cl = warm_tag.clone();
+                    let hib_flag_cl = Arc::clone(&gpu_hibernated);
+                    let act_for_req = Arc::clone(&activity_pair);
+                    let poke_for_stop = SocketAddr::from(([127, 0, 0, 1], port));
                     let up_ms = boot_instant.elapsed().as_secs_f64() * 1000.0;
 
                     std::thread::spawn(move || {
@@ -639,6 +700,11 @@ mod native {
                                             "cached_bytes": g.total_bytes,
                                             "cache_hits": g.hits,
                                             "cache_misses": g.misses,
+                                            "power_profile": power_profile,
+                                            "idle_polling_hz": 0.0,
+                                            "gpu_hibernate_sec": gpu_hibernate_sec,
+                                            "gpu_hibernated": hib_flag_cl.load(Ordering::Relaxed),
+                                            "gpu_arena_bytes": GpuEngine::global().active_arena_bytes(),
                                         });
                                         DaemonRpcResponse {
                                             ok: true,
@@ -662,8 +728,29 @@ mod native {
                                             daemon_elapsed_ms: req_t0.elapsed().as_secs_f64() * 1000.0,
                                         }
                                     }
+                                    "hibernate" => {
+                                        let freed = GpuEngine::global().hibernate_idle_arenas();
+                                        hib_flag_cl.store(true, Ordering::Relaxed);
+                                        let g = cache_cl.lock().unwrap();
+                                        DaemonRpcResponse {
+                                            ok: true,
+                                            result_json: serde_json::json!({
+                                                "ok": true,
+                                                "gpu_hibernated": true,
+                                                "freed_arena_bytes": freed,
+                                                "retained_ram_cache_objects": g.map.len(),
+                                                "retained_ram_cache_bytes": g.total_bytes,
+                                            }).to_string(),
+                                            error: String::new(),
+                                            cache_hits: 0,
+                                            cache_misses: 0,
+                                            daemon_elapsed_ms: req_t0.elapsed().as_secs_f64() * 1000.0,
+                                        }
+                                    }
                                     "stop" => {
                                         stop_cl.store(true, Ordering::Relaxed);
+                                        act_for_req.1.notify_all();
+                                        let _ = TcpStream::connect_timeout(&poke_for_stop, Duration::from_millis(50));
                                         DaemonRpcResponse {
                                             ok: true,
                                             result_json: serde_json::json!({ "ok": true, "stopped": true }).to_string(),
@@ -757,6 +844,37 @@ mod native {
                                             daemon_elapsed_ms: req_t0.elapsed().as_secs_f64() * 1000.0,
                                         },
                                     },
+                                    "gpu-direct-link" => match serde_json::from_str::<
+                                        core_macho::gpu_direct_linker::GpuDirectLinkConfig,
+                                    >(&req.payload_json)
+                                    {
+                                        Ok(cfg) => match core_macho::gpu_direct_linker::run_gpu_direct_link(&cfg) {
+                                            Ok(rep) => DaemonRpcResponse {
+                                                ok: true,
+                                                result_json: serde_json::to_string(&rep).unwrap(),
+                                                error: String::new(),
+                                                cache_hits: 0,
+                                                cache_misses: 0,
+                                                daemon_elapsed_ms: req_t0.elapsed().as_secs_f64() * 1000.0,
+                                            },
+                                            Err(e) => DaemonRpcResponse {
+                                                ok: false,
+                                                result_json: String::new(),
+                                                error: e,
+                                                cache_hits: 0,
+                                                cache_misses: 0,
+                                                daemon_elapsed_ms: req_t0.elapsed().as_secs_f64() * 1000.0,
+                                            },
+                                        },
+                                        Err(e) => DaemonRpcResponse {
+                                            ok: false,
+                                            result_json: String::new(),
+                                            error: format!("Invalid GpuDirectLinkConfig: {e}"),
+                                            cache_hits: 0,
+                                            cache_misses: 0,
+                                            daemon_elapsed_ms: req_t0.elapsed().as_secs_f64() * 1000.0,
+                                        },
+                                    },
                                     other => DaemonRpcResponse {
                                         ok: false,
                                         result_json: String::new(),
@@ -768,6 +886,9 @@ mod native {
                                 }
                             }
                         };
+                        if GpuEngine::global().active_arena_bytes() > 0 {
+                            hib_flag_cl.store(false, Ordering::Relaxed);
+                        }
                         if let Ok(mut out) = serde_json::to_vec(&resp) {
                             out.push(b'\n');
                             let _ = stream.write_all(&out);
@@ -775,11 +896,11 @@ mod native {
                         }
                     });
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
                 Err(_) => {
-                    std::thread::sleep(Duration::from_millis(5));
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             }
         }
@@ -847,6 +968,26 @@ mod native {
                         return 1;
                     }
                 };
+                #[cfg(windows)]
+                {
+                    unsafe extern "system" {
+                        fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+                        fn SetHandleInformation(
+                            hObject: *mut std::ffi::c_void,
+                            dwMask: u32,
+                            dwFlags: u32,
+                        ) -> i32;
+                    }
+                    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+                    for std_id in [(-10i32) as u32, (-11i32) as u32, (-12i32) as u32] {
+                        unsafe {
+                            let h = GetStdHandle(std_id);
+                            if !h.is_null() && (h as isize) != -1 {
+                                let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                            }
+                        }
+                    }
+                }
                 let mut cmd = Command::new(exe);
                 cmd.arg("gpu-daemon")
                     .arg("serve")
@@ -861,37 +1002,9 @@ mod native {
                     .stderr(Stdio::null());
                 #[cfg(windows)]
                 {
-                    use std::ffi::c_void;
                     use std::os::windows::process::CommandExt;
-
-                    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-                    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-                    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
-                    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
-                    const DETACHED_PROCESS: u32 = 0x0000_0008;
-                    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-                    #[link(name = "kernel32")]
-                    unsafe extern "system" {
-                        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
-                        fn SetHandleInformation(
-                            h_object: *mut c_void,
-                            dw_mask: u32,
-                            dw_flags: u32,
-                        ) -> i32;
-                    }
-
-                    let invalid = (-1isize) as *mut c_void;
-                    for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-                        let h = unsafe { GetStdHandle(std_id) };
-                        if !h.is_null() && h != invalid {
-                            let _ = unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
-                        }
-                    }
-                    cmd.creation_flags(
-                        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
-                    );
+                    // DETACHED_PROCESS (0x08) | CREATE_NEW_PROCESS_GROUP (0x200) | CREATE_NO_WINDOW (0x08000000)
+                    cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
                 }
                 if let Err(e) = cmd.spawn() {
                     crate::emit_json_error(&format!("Failed spawning gpu-daemon: {e}"));
@@ -921,6 +1034,30 @@ mod native {
                 }
                 crate::emit_json_error("Timed out waiting for gpu-daemon to become ready");
                 1
+            }
+            "hibernate" => {
+                let Ok(raw) = fs::read_to_string(&state_path) else {
+                    crate::emit_json_error("gpu-daemon is not running");
+                    return 1;
+                };
+                let Ok(st) = serde_json::from_str::<DaemonStateFile>(&raw) else {
+                    crate::emit_json_error("corrupt gpu-daemon state file");
+                    return 1;
+                };
+                match send_rpc_to_state(&st, "hibernate", "", 5_000) {
+                    Ok(resp) if resp.ok => {
+                        println!("{}", resp.result_json);
+                        0
+                    }
+                    Ok(resp) => {
+                        crate::emit_json_error(&resp.error);
+                        1
+                    }
+                    Err(e) => {
+                        crate::emit_json_error(&e);
+                        1
+                    }
+                }
             }
             "status" | "ping" => {
                 let Ok(raw) = fs::read_to_string(&state_path) else {

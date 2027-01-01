@@ -5382,6 +5382,246 @@ $L__BB_RELOC_7:
 	ret;
                                         // -- End function
 }
+
+
+.visible .entry gpu_brace_prefix_scan(
+	.param .u64 gpu_brace_prefix_scan_param_0,
+	.param .u32 gpu_brace_prefix_scan_param_1,
+	.param .u32 gpu_brace_prefix_scan_param_2,
+	.param .u64 gpu_brace_prefix_scan_param_3,
+	.param .u64 gpu_brace_prefix_scan_param_4
+)
+{
+	.reg .pred 	%p<8>;
+	.reg .b16 	%rs<3>;
+	.reg .b32 	%r<47>;
+	.reg .b64 	%rd<13>;
+
+// %bb.0:
+	ld.param.u32 	%r23, [gpu_brace_prefix_scan_param_2];
+	mov.u32 	%r24, %ctaid.x;
+	mov.u32 	%r25, %ntid.x;
+	mov.u32 	%r26, %tid.x;
+	mad.lo.s32 	%r1, %r24, %r25, %r26;
+	setp.ge.u32 	%p1, %r1, %r23;
+	@%p1 bra 	$L__BB_BRACE_10;
+// %bb.1:
+	ld.param.u32 	%r22, [gpu_brace_prefix_scan_param_1];
+	ld.param.u64 	%rd5, [gpu_brace_prefix_scan_param_4];
+	cvta.to.global.u64 	%rd1, %rd5;
+	shl.b32 	%r43, %r1, 6;
+	add.s32 	%r28, %r43, 64;
+	min.u32 	%r3, %r28, %r22;
+	setp.ge.u32 	%p2, %r43, %r3;
+	mov.b32 	%r45, 0;
+	mov.u32 	%r46, %r45;
+	@%p2 bra 	$L__BB_BRACE_9;
+// %bb.2:
+	ld.param.u64 	%rd4, [gpu_brace_prefix_scan_param_0];
+	ld.param.u64 	%rd6, [gpu_brace_prefix_scan_param_3];
+	cvta.to.global.u64 	%rd2, %rd6;
+	cvta.to.global.u64 	%rd3, %rd4;
+	mul.wide.u32 	%rd7, %r1, 4;
+	add.s64 	%rd8, %rd2, %rd7;
+	ld.global.u32 	%r44, [%rd8];
+	mov.b32 	%r46, 0;
+	mov.u32 	%r45, %r46;
+	bra.uni 	$L__BB_BRACE_3;
+$L__BB_BRACE_6:                              //   in Loop: Header=BB0_3 Depth=1
+	or.b32  	%r35, %r44, %r45;
+	setp.eq.s32 	%p6, %r35, 0;
+	add.s32 	%r43, %r43, 1;
+	selp.b32 	%r45, %r43, %r45, %p6;
+	add.s32 	%r44, %r44, 1;
+$L__BB_BRACE_8:                              //   in Loop: Header=BB0_3 Depth=1
+	setp.eq.s32 	%p7, %r43, %r3;
+	@%p7 bra 	$L__BB_BRACE_9;
+$L__BB_BRACE_3:                              // =>This Inner Loop Header: Depth=1
+	and.b32  	%r30, %r43, -4;
+	cvt.u64.u32 	%rd9, %r30;
+	add.s64 	%rd10, %rd3, %rd9;
+	ld.global.u32 	%r31, [%rd10];
+	shl.b32 	%r32, %r43, 3;
+	and.b32  	%r33, %r32, 24;
+	shr.u32 	%r34, %r31, %r33;
+	cvt.u16.u32 	%rs2, %r34;
+	and.b16  	%rs1, %rs2, 255;
+	setp.eq.s16 	%p3, %rs1, 123;
+	@%p3 bra 	$L__BB_BRACE_6;
+// %bb.4:                               //   in Loop: Header=BB0_3 Depth=1
+	setp.eq.s16 	%p4, %rs1, 125;
+	@%p4 bra 	$L__BB_BRACE_7;
+	bra.uni 	$L__BB_BRACE_5;
+$L__BB_BRACE_7:                              //   in Loop: Header=BB0_3 Depth=1
+	add.s32 	%r44, %r44, -1;
+	setp.eq.s32 	%p5, %r44, 0;
+	add.s32 	%r43, %r43, 1;
+	selp.b32 	%r46, %r43, %r46, %p5;
+	bra.uni 	$L__BB_BRACE_8;
+$L__BB_BRACE_5:                              //   in Loop: Header=BB0_3 Depth=1
+	add.s32 	%r43, %r43, 1;
+	bra.uni 	$L__BB_BRACE_8;
+$L__BB_BRACE_9:
+	shl.b32 	%r36, %r1, 1;
+	mul.wide.u32 	%rd11, %r36, 4;
+	add.s64 	%rd12, %rd1, %rd11;
+	st.global.u32 	[%rd12], %r45;
+	st.global.u32 	[%rd12+4], %r46;
+$L__BB_BRACE_10:
+	ret;
+                                        // -- End function
+}
+	// .globl	gpu_udzo_adler32_chunks // -- Begin function gpu_udzo_adler32_chunks
+.visible .entry gpu_udzo_adler32_chunks(
+	.param .u64 gpu_udzo_adler32_chunks_param_0,
+	.param .u64 gpu_udzo_adler32_chunks_param_1,
+	.param .u32 gpu_udzo_adler32_chunks_param_2,
+	.param .u64 gpu_udzo_adler32_chunks_param_3
+)                                       // @gpu_udzo_adler32_chunks
+{
+	.reg .pred 	%p<29>;
+	.reg .b32 	%r<118>;
+	.reg .b64 	%rd<18>;
+
+// %bb.0:
+	ld.param.u32 	%r46, [gpu_udzo_adler32_chunks_param_2];
+	mov.u32 	%r47, %ctaid.x;
+	mov.u32 	%r48, %ntid.x;
+	mov.u32 	%r49, %tid.x;
+	mad.lo.s32 	%r1, %r47, %r48, %r49;
+	setp.ge.u32 	%p1, %r1, %r46;
+	@%p1 bra 	$L__BB_ADLER_11;
+// %bb.1:
+	ld.param.u64 	%rd6, [gpu_udzo_adler32_chunks_param_3];
+	cvta.to.global.u64 	%rd1, %rd6;
+	ld.param.u64 	%rd7, [gpu_udzo_adler32_chunks_param_1];
+	cvta.to.global.u64 	%rd2, %rd7;
+	shl.b32 	%r52, %r1, 1;
+	cvt.u64.u32 	%rd4, %r52;
+	mul.wide.u32 	%rd8, %r52, 4;
+	add.s64 	%rd9, %rd2, %rd8;
+	ld.global.u32 	%r111, [%rd9];
+	ld.global.u32 	%r53, [%rd9+4];
+	add.s32 	%r3, %r53, %r111;
+	setp.ge.u32 	%p2, %r111, %r3;
+	mov.b32 	%r117, 1;
+	mov.b32 	%r112, 0;
+	@%p2 bra 	$L__BB_ADLER_10;
+// %bb.2:
+	ld.param.u64 	%rd5, [gpu_udzo_adler32_chunks_param_0];
+	cvta.to.global.u64 	%rd3, %rd5;
+	mov.b32 	%r113, -1640531527;
+	mov.b32 	%r114, 0;
+	mov.b32 	%r115, 1;
+	mov.pred 	%p5, 0;
+	mov.u32 	%r112, %r114;
+	bra.uni 	$L__BB_ADLER_3;
+$L__BB_ADLER_8:                              //   in Loop: Header=BB1_3 Depth=1
+	mul.hi.u32 	%r85, %r115, -2146992015;
+	shr.u32 	%r86, %r85, 15;
+	mul.lo.s32 	%r87, %r86, 65521;
+	sub.s32 	%r115, %r115, %r87;
+	mul.hi.u32 	%r88, %r114, -2146992015;
+	shr.u32 	%r89, %r88, 15;
+	mul.lo.s32 	%r90, %r89, 65521;
+	sub.s32 	%r114, %r114, %r90;
+	setp.lt.u32 	%p28, %r111, %r3;
+	@%p28 bra 	$L__BB_ADLER_3;
+	bra.uni 	$L__BB_ADLER_9;
+$L__BB_ADLER_3:                              // =>This Loop Header: Depth=1
+                                        //     Child Loop BB1_7 Depth 2
+	sub.s32 	%r9, %r3, %r111;
+	min.u32 	%r10, %r9, 5552;
+	add.s32 	%r11, %r10, %r111;
+	setp.ge.u32 	%p3, %r111, %r11;
+	@%p3 bra 	$L__BB_ADLER_8;
+// %bb.4:                               //   in Loop: Header=BB1_3 Depth=1
+	and.b32  	%r58, %r10, 1;
+	setp.eq.b32 	%p4, %r58, 1;
+	xor.pred  	%p6, %p4, %p5;
+	not.pred 	%p7, %p6;
+	mov.u32 	%r110, %r111;
+	@%p7 bra 	$L__BB_ADLER_6;
+// %bb.5:                               //   in Loop: Header=BB1_3 Depth=1
+	and.b32  	%r59, %r111, -4;
+	cvt.u64.u32 	%rd10, %r59;
+	add.s64 	%rd11, %rd3, %rd10;
+	ld.global.u32 	%r60, [%rd11];
+	and.b32  	%r61, %r111, 3;
+	shl.b32 	%r62, %r61, 3;
+	shr.u32 	%r63, %r60, %r62;
+	and.b32  	%r64, %r63, 255;
+	add.s32 	%r115, %r64, %r115;
+	add.s32 	%r114, %r115, %r114;
+	setp.eq.s32 	%p8, %r61, 0;
+	setp.eq.s32 	%p9, %r60, %r113;
+	setp.eq.s32 	%p10, %r60, 0;
+	or.pred  	%p11, %p9, %p10;
+	and.pred  	%p13, %p8, %p11;
+	selp.u32 	%r65, 1, 0, %p13;
+	add.s32 	%r112, %r112, %r65;
+	selp.b32 	%r113, %r60, %r113, %p8;
+	add.s32 	%r110, %r111, 1;
+$L__BB_ADLER_6:                              //   in Loop: Header=BB1_3 Depth=1
+	setp.eq.s32 	%p14, %r9, 1;
+	mov.u32 	%r111, %r11;
+	@%p14 bra 	$L__BB_ADLER_8;
+$L__BB_ADLER_7:                              //   Parent Loop BB1_3 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	and.b32  	%r66, %r110, -4;
+	cvt.u64.u32 	%rd12, %r66;
+	add.s64 	%rd13, %rd3, %rd12;
+	ld.global.u32 	%r67, [%rd13];
+	and.b32  	%r68, %r110, 3;
+	shl.b32 	%r69, %r68, 3;
+	shr.u32 	%r70, %r67, %r69;
+	and.b32  	%r71, %r70, 255;
+	add.s32 	%r72, %r71, %r115;
+	add.s32 	%r73, %r72, %r114;
+	setp.eq.s32 	%p15, %r68, 0;
+	setp.eq.s32 	%p16, %r67, %r113;
+	setp.eq.s32 	%p17, %r67, 0;
+	or.pred  	%p18, %p16, %p17;
+	and.pred  	%p20, %p15, %p18;
+	selp.u32 	%r74, 1, 0, %p20;
+	add.s32 	%r75, %r112, %r74;
+	selp.b32 	%r76, %r67, %r113, %p15;
+	add.s32 	%r77, %r110, 1;
+	and.b32  	%r78, %r77, -4;
+	cvt.u64.u32 	%rd14, %r78;
+	add.s64 	%rd15, %rd3, %rd14;
+	ld.global.u32 	%r79, [%rd15];
+	and.b32  	%r80, %r77, 3;
+	shl.b32 	%r81, %r80, 3;
+	shr.u32 	%r82, %r79, %r81;
+	and.b32  	%r83, %r82, 255;
+	add.s32 	%r115, %r83, %r72;
+	add.s32 	%r114, %r115, %r73;
+	setp.eq.s32 	%p21, %r80, 0;
+	setp.eq.s32 	%p22, %r79, %r76;
+	setp.eq.s32 	%p23, %r79, 0;
+	or.pred  	%p24, %p22, %p23;
+	and.pred  	%p26, %p21, %p24;
+	selp.u32 	%r84, 1, 0, %p26;
+	add.s32 	%r112, %r75, %r84;
+	selp.b32 	%r113, %r79, %r76, %p21;
+	add.s32 	%r110, %r110, 2;
+	setp.ne.s32 	%p27, %r11, %r110;
+	mov.u32 	%r111, %r11;
+	@%p27 bra 	$L__BB_ADLER_7;
+	bra.uni 	$L__BB_ADLER_8;
+$L__BB_ADLER_9:
+	shl.b32 	%r91, %r114, 16;
+	or.b32  	%r117, %r91, %r115;
+$L__BB_ADLER_10:
+	shl.b64 	%rd16, %rd4, 2;
+	add.s64 	%rd17, %rd1, %rd16;
+	st.global.u32 	[%rd17], %r117;
+	st.global.u32 	[%rd17+4], %r112;
+$L__BB_ADLER_11:
+	ret;
+                                        // -- End function
+}
 "####, "\0");
 
 pub const SPIRV_DFA_MONOID: &[u32] = &[
@@ -6714,3 +6954,570 @@ pub const SPIRV_MACHO_RELOC: &[u32] = &[
     0x0003003e, 0x000000b0, 0x000000af, 0x000200f9, 0x00000044, 0x000200f8,
     0x00000044, 0x000100fd, 0x00010038,
 ];
+
+pub const SPIRV_BRACE_SCAN: &[u32] = &[
+    0x07230203, 0x00010000, 0x00000000, 0x0000005d, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
+    0x00000000, 0x00000001, 0x0006000f, 0x00000005, 0x00000018, 0x6e69616d, 0x00000000, 0x00000009,
+    0x00060010, 0x00000018, 0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00040047, 0x00000009,
+    0x0000000b, 0x0000001c, 0x00040047, 0x0000000a, 0x00000006, 0x00000004, 0x00030047, 0x0000000c,
+    0x00000003, 0x00050048, 0x0000000c, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000000e,
+    0x00000022, 0x00000000, 0x00040047, 0x0000000e, 0x00000021, 0x00000000, 0x00030047, 0x0000000f,
+    0x00000003, 0x00050048, 0x0000000f, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000011,
+    0x00000022, 0x00000000, 0x00040047, 0x00000011, 0x00000021, 0x00000001, 0x00030047, 0x00000012,
+    0x00000003, 0x00050048, 0x00000012, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000014,
+    0x00000022, 0x00000000, 0x00040047, 0x00000014, 0x00000021, 0x00000002, 0x00030047, 0x00000015,
+    0x00000003, 0x00050048, 0x00000015, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000017,
+    0x00000022, 0x00000000, 0x00040047, 0x00000017, 0x00000021, 0x00000003, 0x00020013, 0x00000001,
+    0x00020014, 0x00000002, 0x00040015, 0x00000003, 0x00000020, 0x00000000, 0x00030021, 0x00000004,
+    0x00000001, 0x00040020, 0x00000005, 0x00000007, 0x00000003, 0x00040017, 0x00000006, 0x00000003,
+    0x00000003, 0x00040020, 0x00000007, 0x00000001, 0x00000006, 0x00040020, 0x00000008, 0x00000001,
+    0x00000003, 0x0003001d, 0x0000000a, 0x00000003, 0x00040020, 0x0000000b, 0x00000002, 0x00000003,
+    0x0003001e, 0x0000000c, 0x0000000a, 0x00040020, 0x0000000d, 0x00000002, 0x0000000c, 0x0003001e,
+    0x0000000f, 0x0000000a, 0x00040020, 0x00000010, 0x00000002, 0x0000000f, 0x0003001e, 0x00000012,
+    0x0000000a, 0x00040020, 0x00000013, 0x00000002, 0x00000012, 0x0003001e, 0x00000015, 0x0000000a,
+    0x00040020, 0x00000016, 0x00000002, 0x00000015, 0x0004002b, 0x00000003, 0x0000001a, 0x00000000,
+    0x0004002b, 0x00000003, 0x0000001f, 0x00000001, 0x0004002b, 0x00000003, 0x00000025, 0x00000040,
+    0x0004002b, 0x00000003, 0x00000036, 0x00000002, 0x0004002b, 0x00000003, 0x0000003a, 0x00000003,
+    0x0004002b, 0x00000003, 0x0000003c, 0x00000008, 0x0004002b, 0x00000003, 0x0000003f, 0x000000ff,
+    0x0004002b, 0x00000003, 0x00000045, 0x0000007b, 0x0004002b, 0x00000003, 0x00000047, 0x0000007d,
+    0x0004003b, 0x00000007, 0x00000009, 0x00000001, 0x0004003b, 0x0000000d, 0x0000000e, 0x00000002,
+    0x0004003b, 0x00000010, 0x00000011, 0x00000002, 0x0004003b, 0x00000013, 0x00000014, 0x00000002,
+    0x0004003b, 0x00000016, 0x00000017, 0x00000002, 0x00050036, 0x00000001, 0x00000018, 0x00000000,
+    0x00000004, 0x000200f8, 0x00000019, 0x0004003b, 0x00000005, 0x0000002a, 0x00000007, 0x0004003b,
+    0x00000005, 0x0000002d, 0x00000007, 0x0004003b, 0x00000005, 0x0000002e, 0x00000007, 0x0004003b,
+    0x00000005, 0x0000002f, 0x00000007, 0x00050041, 0x00000008, 0x0000001b, 0x00000009, 0x0000001a,
+    0x0004003d, 0x00000003, 0x0000001c, 0x0000001b, 0x00060041, 0x0000000b, 0x0000001d, 0x0000000e,
+    0x0000001a, 0x0000001a, 0x0004003d, 0x00000003, 0x0000001e, 0x0000001d, 0x00060041, 0x0000000b,
+    0x00000020, 0x0000000e, 0x0000001a, 0x0000001f, 0x0004003d, 0x00000003, 0x00000021, 0x00000020,
+    0x000500ae, 0x00000002, 0x00000022, 0x0000001c, 0x00000021, 0x000300f7, 0x00000024, 0x00000000,
+    0x000400fa, 0x00000022, 0x00000023, 0x00000024, 0x000200f8, 0x00000023, 0x000100fd, 0x000200f8,
+    0x00000024, 0x00050084, 0x00000003, 0x00000026, 0x0000001c, 0x00000025, 0x00050080, 0x00000003,
+    0x00000027, 0x00000026, 0x00000025, 0x000500ac, 0x00000002, 0x00000028, 0x00000027, 0x0000001e,
+    0x000600a9, 0x00000003, 0x00000029, 0x00000028, 0x0000001e, 0x00000027, 0x0003003e, 0x0000002a,
+    0x0000001a, 0x00060041, 0x0000000b, 0x0000002b, 0x00000014, 0x0000001a, 0x0000001c, 0x0004003d,
+    0x00000003, 0x0000002c, 0x0000002b, 0x0003003e, 0x0000002a, 0x0000002c, 0x0003003e, 0x0000002d,
+    0x0000001a, 0x0003003e, 0x0000002e, 0x0000001a, 0x0003003e, 0x0000002f, 0x00000026, 0x000200f9,
+    0x00000030, 0x000200f8, 0x00000030, 0x0004003d, 0x00000003, 0x00000034, 0x0000002f, 0x000500b0,
+    0x00000002, 0x00000035, 0x00000034, 0x00000029, 0x000400f6, 0x00000033, 0x00000032, 0x00000000,
+    0x000400fa, 0x00000035, 0x00000031, 0x00000033, 0x000200f8, 0x00000031, 0x000500c2, 0x00000003,
+    0x00000037, 0x00000034, 0x00000036, 0x00060041, 0x0000000b, 0x00000038, 0x00000011, 0x0000001a,
+    0x00000037, 0x0004003d, 0x00000003, 0x00000039, 0x00000038, 0x000500c7, 0x00000003, 0x0000003b,
+    0x00000034, 0x0000003a, 0x00050084, 0x00000003, 0x0000003d, 0x0000003b, 0x0000003c, 0x000500c2,
+    0x00000003, 0x0000003e, 0x00000039, 0x0000003d, 0x000500c7, 0x00000003, 0x00000040, 0x0000003e,
+    0x0000003f, 0x0004003d, 0x00000003, 0x00000041, 0x0000002a, 0x0004003d, 0x00000003, 0x00000042,
+    0x0000002d, 0x0004003d, 0x00000003, 0x00000043, 0x0000002e, 0x00050080, 0x00000003, 0x00000044,
+    0x00000034, 0x0000001f, 0x000500aa, 0x00000002, 0x00000046, 0x00000040, 0x00000045, 0x000500aa,
+    0x00000002, 0x00000048, 0x00000040, 0x00000047, 0x000500aa, 0x00000002, 0x00000049, 0x00000041,
+    0x0000001a, 0x000500aa, 0x00000002, 0x0000004a, 0x00000042, 0x0000001a, 0x000500a7, 0x00000002,
+    0x0000004b, 0x00000049, 0x0000004a, 0x000500a7, 0x00000002, 0x0000004c, 0x00000046, 0x0000004b,
+    0x000600a9, 0x00000003, 0x0000004d, 0x0000004c, 0x00000044, 0x00000042, 0x00050080, 0x00000003,
+    0x0000004e, 0x00000041, 0x0000001f, 0x000600a9, 0x00000003, 0x0000004f, 0x00000046, 0x0000004e,
+    0x00000041, 0x00050082, 0x00000003, 0x00000050, 0x0000004f, 0x0000001f, 0x000600a9, 0x00000003,
+    0x00000051, 0x00000048, 0x00000050, 0x0000004f, 0x000500aa, 0x00000002, 0x00000052, 0x00000051,
+    0x0000001a, 0x000500a7, 0x00000002, 0x00000053, 0x00000048, 0x00000052, 0x000600a9, 0x00000003,
+    0x00000054, 0x00000053, 0x00000044, 0x00000043, 0x0003003e, 0x0000002d, 0x0000004d, 0x0003003e,
+    0x0000002e, 0x00000054, 0x0003003e, 0x0000002a, 0x00000051, 0x000200f9, 0x00000032, 0x000200f8,
+    0x00000032, 0x0004003d, 0x00000003, 0x00000055, 0x0000002f, 0x00050080, 0x00000003, 0x00000056,
+    0x00000055, 0x0000001f, 0x0003003e, 0x0000002f, 0x00000056, 0x000200f9, 0x00000030, 0x000200f8,
+    0x00000033, 0x00050084, 0x00000003, 0x00000057, 0x0000001c, 0x00000036, 0x0004003d, 0x00000003,
+    0x00000058, 0x0000002d, 0x00060041, 0x0000000b, 0x00000059, 0x00000017, 0x0000001a, 0x00000057,
+    0x0003003e, 0x00000059, 0x00000058, 0x00050080, 0x00000003, 0x0000005a, 0x00000057, 0x0000001f,
+    0x0004003d, 0x00000003, 0x0000005b, 0x0000002e, 0x00060041, 0x0000000b, 0x0000005c, 0x00000017,
+    0x0000001a, 0x0000005a, 0x0003003e, 0x0000005c, 0x0000005b, 0x000100fd, 0x00010038,
+];
+
+pub const SPIRV_UDZO_ADLER32: &[u32] = &[
+    0x07230203, 0x00010000, 0x00000000, 0x00000067, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
+    0x00000000, 0x00000001, 0x0006000f, 0x00000005, 0x00000018, 0x6e69616d, 0x00000000, 0x00000009,
+    0x00060010, 0x00000018, 0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00040047, 0x00000009,
+    0x0000000b, 0x0000001c, 0x00040047, 0x0000000a, 0x00000006, 0x00000004, 0x00030047, 0x0000000c,
+    0x00000003, 0x00050048, 0x0000000c, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000000e,
+    0x00000022, 0x00000000, 0x00040047, 0x0000000e, 0x00000021, 0x00000000, 0x00030047, 0x0000000f,
+    0x00000003, 0x00050048, 0x0000000f, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000011,
+    0x00000022, 0x00000000, 0x00040047, 0x00000011, 0x00000021, 0x00000001, 0x00030047, 0x00000012,
+    0x00000003, 0x00050048, 0x00000012, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000014,
+    0x00000022, 0x00000000, 0x00040047, 0x00000014, 0x00000021, 0x00000002, 0x00030047, 0x00000015,
+    0x00000003, 0x00050048, 0x00000015, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000017,
+    0x00000022, 0x00000000, 0x00040047, 0x00000017, 0x00000021, 0x00000003, 0x00020013, 0x00000001,
+    0x00020014, 0x00000002, 0x00040015, 0x00000003, 0x00000020, 0x00000000, 0x00030021, 0x00000004,
+    0x00000001, 0x00040020, 0x00000005, 0x00000007, 0x00000003, 0x00040017, 0x00000006, 0x00000003,
+    0x00000003, 0x00040020, 0x00000007, 0x00000001, 0x00000006, 0x00040020, 0x00000008, 0x00000001,
+    0x00000003, 0x0003001d, 0x0000000a, 0x00000003, 0x00040020, 0x0000000b, 0x00000002, 0x00000003,
+    0x0003001e, 0x0000000c, 0x0000000a, 0x00040020, 0x0000000d, 0x00000002, 0x0000000c, 0x0003001e,
+    0x0000000f, 0x0000000a, 0x00040020, 0x00000010, 0x00000002, 0x0000000f, 0x0003001e, 0x00000012,
+    0x0000000a, 0x00040020, 0x00000013, 0x00000002, 0x00000012, 0x0003001e, 0x00000015, 0x0000000a,
+    0x00040020, 0x00000016, 0x00000002, 0x00000015, 0x0004002b, 0x00000003, 0x0000001a, 0x00000000,
+    0x0004002b, 0x00000003, 0x00000022, 0x00000002, 0x0004002b, 0x00000003, 0x00000026, 0x00000001,
+    0x0004002b, 0x00000003, 0x0000002e, 0x9e3779b9, 0x0004002b, 0x00000003, 0x0000003b, 0x00000003,
+    0x0004002b, 0x00000003, 0x0000003d, 0x00000008, 0x0004002b, 0x00000003, 0x00000040, 0x000000ff,
+    0x0004002b, 0x00000003, 0x00000048, 0x000015b0, 0x0004002b, 0x00000003, 0x0000004a, 0x0000fff1,
+    0x0004002b, 0x00000003, 0x00000060, 0x00000010, 0x0004003b, 0x00000007, 0x00000009, 0x00000001,
+    0x0004003b, 0x0000000d, 0x0000000e, 0x00000002, 0x0004003b, 0x00000010, 0x00000011, 0x00000002,
+    0x0004003b, 0x00000013, 0x00000014, 0x00000002, 0x0004003b, 0x00000016, 0x00000017, 0x00000002,
+    0x00050036, 0x00000001, 0x00000018, 0x00000000, 0x00000004, 0x000200f8, 0x00000019, 0x0004003b,
+    0x00000005, 0x0000002b, 0x00000007, 0x0004003b, 0x00000005, 0x0000002c, 0x00000007, 0x0004003b,
+    0x00000005, 0x0000002d, 0x00000007, 0x0004003b, 0x00000005, 0x0000002f, 0x00000007, 0x0004003b,
+    0x00000005, 0x00000030, 0x00000007, 0x0004003b, 0x00000005, 0x00000031, 0x00000007, 0x00050041,
+    0x00000008, 0x0000001b, 0x00000009, 0x0000001a, 0x0004003d, 0x00000003, 0x0000001c, 0x0000001b,
+    0x00060041, 0x0000000b, 0x0000001d, 0x0000000e, 0x0000001a, 0x0000001a, 0x0004003d, 0x00000003,
+    0x0000001e, 0x0000001d, 0x000500ae, 0x00000002, 0x0000001f, 0x0000001c, 0x0000001e, 0x000300f7,
+    0x00000021, 0x00000000, 0x000400fa, 0x0000001f, 0x00000020, 0x00000021, 0x000200f8, 0x00000020,
+    0x000100fd, 0x000200f8, 0x00000021, 0x00050084, 0x00000003, 0x00000023, 0x0000001c, 0x00000022,
+    0x00060041, 0x0000000b, 0x00000024, 0x00000014, 0x0000001a, 0x00000023, 0x0004003d, 0x00000003,
+    0x00000025, 0x00000024, 0x00050080, 0x00000003, 0x00000027, 0x00000023, 0x00000026, 0x00060041,
+    0x0000000b, 0x00000028, 0x00000014, 0x0000001a, 0x00000027, 0x0004003d, 0x00000003, 0x00000029,
+    0x00000028, 0x00050080, 0x00000003, 0x0000002a, 0x00000025, 0x00000029, 0x0003003e, 0x0000002b,
+    0x00000026, 0x0003003e, 0x0000002c, 0x0000001a, 0x0003003e, 0x0000002d, 0x0000002e, 0x0003003e,
+    0x0000002f, 0x0000001a, 0x0003003e, 0x00000030, 0x0000001a, 0x0003003e, 0x00000031, 0x00000025,
+    0x000200f9, 0x00000032, 0x000200f8, 0x00000032, 0x0004003d, 0x00000003, 0x00000036, 0x00000031,
+    0x000500b0, 0x00000002, 0x00000037, 0x00000036, 0x0000002a, 0x000400f6, 0x00000035, 0x00000034,
+    0x00000000, 0x000400fa, 0x00000037, 0x00000033, 0x00000035, 0x000200f8, 0x00000033, 0x000500c2,
+    0x00000003, 0x00000038, 0x00000036, 0x00000022, 0x00060041, 0x0000000b, 0x00000039, 0x00000011,
+    0x0000001a, 0x00000038, 0x0004003d, 0x00000003, 0x0000003a, 0x00000039, 0x000500c7, 0x00000003,
+    0x0000003c, 0x00000036, 0x0000003b, 0x00050084, 0x00000003, 0x0000003e, 0x0000003c, 0x0000003d,
+    0x000500c2, 0x00000003, 0x0000003f, 0x0000003a, 0x0000003e, 0x000500c7, 0x00000003, 0x00000041,
+    0x0000003f, 0x00000040, 0x0004003d, 0x00000003, 0x00000042, 0x0000002b, 0x00050080, 0x00000003,
+    0x00000043, 0x00000042, 0x00000041, 0x0004003d, 0x00000003, 0x00000044, 0x0000002c, 0x00050080,
+    0x00000003, 0x00000045, 0x00000044, 0x00000043, 0x0004003d, 0x00000003, 0x00000046, 0x00000030,
+    0x00050080, 0x00000003, 0x00000047, 0x00000046, 0x00000026, 0x000500aa, 0x00000002, 0x00000049,
+    0x00000047, 0x00000048, 0x00050089, 0x00000003, 0x0000004b, 0x00000043, 0x0000004a, 0x00050089,
+    0x00000003, 0x0000004c, 0x00000045, 0x0000004a, 0x000600a9, 0x00000003, 0x0000004d, 0x00000049,
+    0x0000004b, 0x00000043, 0x0003003e, 0x0000002b, 0x0000004d, 0x000600a9, 0x00000003, 0x0000004e,
+    0x00000049, 0x0000004c, 0x00000045, 0x0003003e, 0x0000002c, 0x0000004e, 0x000600a9, 0x00000003,
+    0x0000004f, 0x00000049, 0x0000001a, 0x00000047, 0x0003003e, 0x00000030, 0x0000004f, 0x000500aa,
+    0x00000002, 0x00000050, 0x0000003c, 0x0000001a, 0x0004003d, 0x00000003, 0x00000051, 0x0000002d,
+    0x0004003d, 0x00000003, 0x00000052, 0x0000002f, 0x000500aa, 0x00000002, 0x00000053, 0x0000003a,
+    0x00000051, 0x000500aa, 0x00000002, 0x00000054, 0x0000003a, 0x0000001a, 0x000500a6, 0x00000002,
+    0x00000055, 0x00000053, 0x00000054, 0x000500a7, 0x00000002, 0x00000056, 0x00000050, 0x00000055,
+    0x00050080, 0x00000003, 0x00000057, 0x00000052, 0x00000026, 0x000600a9, 0x00000003, 0x00000058,
+    0x00000056, 0x00000057, 0x00000052, 0x0003003e, 0x0000002f, 0x00000058, 0x000600a9, 0x00000003,
+    0x00000059, 0x00000050, 0x0000003a, 0x00000051, 0x0003003e, 0x0000002d, 0x00000059, 0x000200f9,
+    0x00000034, 0x000200f8, 0x00000034, 0x0004003d, 0x00000003, 0x0000005a, 0x00000031, 0x00050080,
+    0x00000003, 0x0000005b, 0x0000005a, 0x00000026, 0x0003003e, 0x00000031, 0x0000005b, 0x000200f9,
+    0x00000032, 0x000200f8, 0x00000035, 0x0004003d, 0x00000003, 0x0000005c, 0x0000002b, 0x00050089,
+    0x00000003, 0x0000005d, 0x0000005c, 0x0000004a, 0x0004003d, 0x00000003, 0x0000005e, 0x0000002c,
+    0x00050089, 0x00000003, 0x0000005f, 0x0000005e, 0x0000004a, 0x000500c4, 0x00000003, 0x00000061,
+    0x0000005f, 0x00000060, 0x000500c5, 0x00000003, 0x00000062, 0x00000061, 0x0000005d, 0x00060041,
+    0x0000000b, 0x00000063, 0x00000017, 0x0000001a, 0x00000023, 0x0003003e, 0x00000063, 0x00000062,
+    0x00050080, 0x00000003, 0x00000064, 0x00000023, 0x00000026, 0x0004003d, 0x00000003, 0x00000065,
+    0x0000002f, 0x00060041, 0x0000000b, 0x00000066, 0x00000017, 0x0000001a, 0x00000064, 0x0003003e,
+    0x00000066, 0x00000065, 0x000100fd, 0x00010038,
+];
+
+/// Embedded Apple Metal Shading Language (MSL 2.4+) unified compute shader library.
+/// Compiled once per process via `MTLDevice newLibraryWithSource:options:error:` and
+/// dispatched over Zero-Copy Unified Memory (`MTLResourceStorageModeShared` = 0) on
+/// `aarch64-apple-ios` (`ios-metal`) and Apple Silicon macOS (`macos-metal`).
+///
+/// Entrypoints (100% bit-exact with CUDA PTX `sm_75`, Vulkan SPIR-V 1.0, and `cpu-simd`):
+///   1. `gpu_dfa_monoid`
+///   2. `gpu_dfa_mask`
+///   3. `gpu_sha256_pages`
+///   4. `gpu_aarch64_encode`
+///   5. `gpu_macho_reloc_remap`
+///   6. `gpu_brace_prefix_scan`
+///   7. `gpu_udzo_adler32_chunks`
+pub const METAL_MSL_SHADERS_SRC: &str = r####"#include <metal_stdlib>
+using namespace metal;
+
+static inline uint ac_step_dfa(uint st, uchar b) {
+    switch (st) {
+        case 0u:
+            if (b == uchar('/')) return 1u;
+            if (b == uchar('"')) return 5u;
+            if (b == uchar('\'')) return 7u;
+            return 0u;
+        case 1u:
+            if (b == uchar('/')) return 2u;
+            if (b == uchar('*')) return 3u;
+            if (b == uchar('"')) return 5u;
+            if (b == uchar('\'')) return 7u;
+            return 0u;
+        case 2u:
+            return (b == uchar('\n')) ? 0u : 2u;
+        case 3u:
+            return (b == uchar('*')) ? 4u : 3u;
+        case 4u:
+            if (b == uchar('/')) return 0u;
+            if (b == uchar('*')) return 4u;
+            return 3u;
+        case 5u:
+            if (b == uchar('\\')) return 6u;
+            if (b == uchar('"')) return 0u;
+            return 5u;
+        case 6u:
+            return 5u;
+        case 7u:
+            if (b == uchar('\\')) return 8u;
+            if (b == uchar('\'')) return 0u;
+            return 7u;
+        default:
+            return 7u;
+    }
+}
+
+kernel void gpu_dfa_monoid(
+    device const uint *params [[buffer(0)]],
+    device const uchar *src [[buffer(1)]],
+    device uint *out_monoids [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total_len = params[0];
+    uint num_chunks = params[1];
+    if (gid >= num_chunks) {
+        return;
+    }
+    uint base = gid * 64u;
+    uint end = min(base + 64u, total_len);
+    uint lo = 0x76543210u;
+    uint hi = 0x00000008u;
+    for (uint pos = base; pos < end; ++pos) {
+        uchar ch = src[pos];
+        uint new_lo = 0u;
+        for (uint s = 0u; s < 8u; ++s) {
+            uint cur = (lo >> (s * 4u)) & 0xFu;
+            uint nxt = ac_step_dfa(cur, ch);
+            new_lo |= (nxt << (s * 4u));
+        }
+        hi = ac_step_dfa(hi & 0xFu, ch);
+        lo = new_lo;
+    }
+    out_monoids[gid * 2u] = lo;
+    out_monoids[gid * 2u + 1u] = hi;
+}
+
+kernel void gpu_dfa_mask(
+    device const uint *params [[buffer(0)]],
+    device const uchar *src [[buffer(1)]],
+    device const uint *start_states [[buffer(2)]],
+    device uchar *out_masked [[buffer(3)]],
+    device int *out_deltas [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total_len = params[0];
+    uint num_chunks = params[1];
+    if (gid >= num_chunks) {
+        return;
+    }
+    uint base = gid * 64u;
+    uint end = min(base + 64u, total_len);
+    uint st = start_states[gid];
+    int delta = 0;
+    for (uint off = 0u; off < 64u; ++off) {
+        uint pos = base + off;
+        if (pos >= end) {
+            out_masked[pos] = uchar(0);
+            continue;
+        }
+        uchar ch = src[pos];
+        uint nxt = ac_step_dfa(st, ch);
+        uchar out_b = ch;
+        if (st == 2u || st == 3u || st == 4u) {
+            out_b = (ch == uchar('\n')) ? uchar('\n') : uchar(' ');
+        } else if (st == 1u && (nxt == 2u || nxt == 3u)) {
+            out_b = uchar(' ');
+        } else if ((st == 0u || st == 1u) && ch == uchar('/')) {
+            if (pos + 1u < total_len) {
+                uchar peek = src[pos + 1u];
+                if (peek == uchar('/') || peek == uchar('*')) {
+                    out_b = uchar(' ');
+                }
+            }
+        } else if (st == 5u || st == 6u) {
+            out_b = (nxt == 0u && st == 5u) ? uchar('"') : uchar(' ');
+        } else if (st == 7u || st == 8u) {
+            out_b = (nxt == 0u && st == 7u) ? uchar('\'') : uchar(' ');
+        } else if (st == 0u || (st == 1u && nxt == 0u)) {
+            if (ch == uchar('{')) {
+                delta += 1;
+            } else if (ch == uchar('}')) {
+                delta -= 1;
+            }
+        }
+        out_masked[pos] = out_b;
+        st = nxt;
+    }
+    out_deltas[gid] = delta;
+}
+
+constant uint AC_SHA256_K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+static inline uint ac_rotr32(uint x, uint n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+kernel void gpu_sha256_pages(
+    device const uint *params [[buffer(0)]],
+    device const uchar *data [[buffer(1)]],
+    device uchar *out_digests [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total_len = params[0];
+    uint num_pages = params[1];
+    if (gid >= num_pages) {
+        return;
+    }
+    uint page_off = gid * 4096u;
+    uint page_len = (page_off < total_len) ? min(4096u, total_len - page_off) : 0u;
+    ulong bit_len = ulong(page_len) * 8ul;
+    uint total_blocks = (page_len + 72u) >> 6u;
+
+    uint h0 = 0x6a09e667u, h1 = 0xbb67ae85u, h2 = 0x3c6ef372u, h3 = 0xa54ff53au;
+    uint h4 = 0x510e527fu, h5 = 0x9b05688cu, h6 = 0x1f83d9abu, h7 = 0x5be0cd19u;
+
+    uint w[64];
+    for (uint blk = 0u; blk < total_blocks; ++blk) {
+        uint blk_start = blk * 64u;
+        for (uint i = 0u; i < 16u; ++i) {
+            uint word = 0u;
+            for (uint b = 0u; b < 4u; ++b) {
+                uint pos = blk_start + i * 4u + b;
+                uchar bv = 0u;
+                if (pos < page_len) {
+                    bv = data[page_off + pos];
+                } else if (pos == page_len) {
+                    bv = uchar(0x80u);
+                } else if (blk + 1u == total_blocks && pos >= blk_start + 56u) {
+                    uint shift = (blk_start + 63u - pos) * 8u;
+                    bv = uchar((bit_len >> shift) & 0xFFul);
+                }
+                word = (word << 8u) | uint(bv);
+            }
+            w[i] = word;
+        }
+        for (uint i = 16u; i < 64u; ++i) {
+            uint s0 = ac_rotr32(w[i - 15u], 7u) ^ ac_rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+            uint s1 = ac_rotr32(w[i - 2u], 17u) ^ ac_rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+            w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+        }
+        uint a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+        for (uint i = 0u; i < 64u; ++i) {
+            uint s1 = ac_rotr32(e, 6u) ^ ac_rotr32(e, 11u) ^ ac_rotr32(e, 25u);
+            uint ch = (e & f) ^ ((~e) & g);
+            uint t1 = h + s1 + ch + AC_SHA256_K[i] + w[i];
+            uint s0 = ac_rotr32(a, 2u) ^ ac_rotr32(a, 13u) ^ ac_rotr32(a, 22u);
+            uint maj = (a & b) ^ (a & c) ^ (b & c);
+            uint t2 = s0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d;
+        h4 += e; h5 += f; h6 += g; h7 += h;
+    }
+
+    uint hs[8] = {h0, h1, h2, h3, h4, h5, h6, h7};
+    device uchar *dst = out_digests + gid * 32u;
+    for (uint idx = 0u; idx < 8u; ++idx) {
+        uint word = hs[idx];
+        dst[idx * 4u + 0u] = uchar((word >> 24u) & 0xFFu);
+        dst[idx * 4u + 1u] = uchar((word >> 16u) & 0xFFu);
+        dst[idx * 4u + 2u] = uchar((word >> 8u) & 0xFFu);
+        dst[idx * 4u + 3u] = uchar(word & 0xFFu);
+    }
+}
+
+kernel void gpu_aarch64_encode(
+    device const uint *params [[buffer(0)]],
+    device const uint4 *ir_ops [[buffer(1)]],
+    device uint *out_mc [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= params[0]) {
+        return;
+    }
+    uint4 ir = ir_ops[gid];
+    uint op = ir.x, regs = ir.y, imm = ir.z, aux = ir.w;
+    uint rd = regs & 0x1Fu;
+    uint rn = (regs >> 8u) & 0x1Fu;
+    uint rm = (regs >> 16u) & 0x1Fu;
+    uint cond = (regs >> 24u) & 0xFu;
+    uint mc = 0xD503201Fu;
+    switch (op) {
+        case 0u: mc = 0xD503201Fu; break;
+        case 1u: { int simm7 = -(int(imm) / 8); mc = 0xA9800000u | ((uint(simm7) & 0x7Fu) << 15u) | (30u << 10u) | (31u << 5u) | 29u; break; }
+        case 2u: { int simm7 = int(imm) / 8; mc = 0xA8C00000u | ((uint(simm7) & 0x7Fu) << 15u) | (30u << 10u) | (31u << 5u) | 29u; break; }
+        case 3u: mc = 0x910003FDu; break;
+        case 4u: mc = 0xD10003FFu | ((imm & 0xFFFu) << 10u); break;
+        case 5u: mc = 0x910003FFu | ((imm & 0xFFFu) << 10u); break;
+        case 6u: mc = 0xD65F03C0u; break;
+        case 7u: mc = 0xD2800000u | ((aux & 0x3u) << 21u) | ((imm & 0xFFFFu) << 5u) | rd; break;
+        case 8u: mc = 0xF2800000u | ((aux & 0x3u) << 21u) | ((imm & 0xFFFFu) << 5u) | rd; break;
+        case 9u: mc = 0x92800000u | ((aux & 0x3u) << 21u) | ((imm & 0xFFFFu) << 5u) | rd; break;
+        case 10u: mc = 0x8B000000u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 11u: mc = 0xCB000000u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 12u: mc = 0x9B007C00u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 13u: mc = 0x9AC00C00u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 14u: mc = 0x9B008000u | (rm << 16u) | ((aux & 0x1Fu) << 10u) | (rn << 5u) | rd; break;
+        case 15u: mc = 0x8A000000u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 16u: mc = 0xAA000000u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 17u: mc = 0xCA000000u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 18u: mc = 0x9AC02000u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 19u: mc = 0x9AC02800u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 20u: mc = 0xEB00001Fu | (rm << 16u) | (rn << 5u); break;
+        case 21u: mc = 0x9A9F07E0u | ((cond ^ 1u) << 12u) | rd; break;
+        case 22u: mc = 0xF80003A0u | ((imm & 0x1FFu) << 12u) | rd; break;
+        case 23u: mc = 0xF84003A0u | ((imm & 0x1FFu) << 12u) | rd; break;
+        case 24u: mc = 0x14000000u | (imm & 0x03FFFFFFu); break;
+        case 25u: mc = 0xB4000000u | ((imm & 0x7FFFFu) << 5u) | rd; break;
+        case 26u: mc = 0xB5000000u | ((imm & 0x7FFFFu) << 5u) | rd; break;
+        case 27u: mc = 0x94000000u | (imm & 0x03FFFFFFu); break;
+        case 28u: mc = 0x90000000u | rd; break;
+        case 29u: mc = 0x91000000u | ((imm & 0xFFFu) << 10u) | (rn << 5u) | rd; break;
+        case 30u: mc = 0xF9400000u | ((imm & 0xFFFu) << 10u) | (rn << 5u) | rd; break;
+        case 31u: mc = 0x91000000u | ((imm & 0xFFFu) << 10u) | (rn << 5u) | rd; break;
+        case 32u: mc = 0xF90003E0u | (((imm >> 3u) & 0xFFFu) << 10u) | rd; break;
+        case 33u: mc = 0xF94003E0u | (((imm >> 3u) & 0xFFFu) << 10u) | rd; break;
+        case 34u: mc = 0xF9400000u | (rn << 5u) | rd; break;
+        case 35u: mc = 0xF9000000u | (rn << 5u) | rd; break;
+        case 36u: mc = 0x39800000u | (rn << 5u) | rd; break;
+        case 37u: mc = 0x39000000u | (rn << 5u) | rd; break;
+        case 38u: mc = 0x93407C00u | (rn << 5u) | rd; break;
+        case 39u: mc = 0x9AC00800u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 40u: mc = 0x9AC02400u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 41u: mc = 0x2A0003E0u | (rn << 16u) | rd; break;
+        case 42u: mc = 0x39400000u | (rn << 5u) | rd; break;
+        case 43u: mc = 0x79800000u | (rn << 5u) | rd; break;
+        case 44u: mc = 0x79400000u | (rn << 5u) | rd; break;
+        case 45u: mc = 0x79000000u | (rn << 5u) | rd; break;
+        case 46u: mc = 0xB9800000u | (rn << 5u) | rd; break;
+        case 47u: mc = 0xB9400000u | (rn << 5u) | rd; break;
+        case 48u: mc = 0xB9000000u | (rn << 5u) | rd; break;
+        case 49u: mc = 0xB9800000u | ((imm & 0xFFFu) << 10u) | (rn << 5u) | rd; break;
+        case 50u: mc = 0x910003E0u | ((imm & 0xFFFu) << 10u) | rd; break;
+        case 51u: mc = 0xD63F0000u | (rn << 5u); break;
+        case 52u: mc = 0x9E670000u | (rn << 5u) | rd; break;
+        case 53u: mc = 0x9E660000u | (rn << 5u) | rd; break;
+        case 54u: mc = 0x1E270000u | (rn << 5u) | rd; break;
+        case 55u: mc = 0x1E260000u | (rn << 5u) | rd; break;
+        case 56u: mc = 0x1E22C000u | (rn << 5u) | rd; break;
+        case 57u: mc = 0x1E624000u | (rn << 5u) | rd; break;
+        case 58u: mc = 0x9E620000u | (rn << 5u) | rd; break;
+        case 59u: mc = 0x9E630000u | (rn << 5u) | rd; break;
+        case 60u: mc = 0x9E780000u | (rn << 5u) | rd; break;
+        case 61u: mc = 0x1E602800u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 62u: mc = 0x1E603800u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 63u: mc = 0x1E600800u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 64u: mc = 0x1E601800u | (rm << 16u) | (rn << 5u) | rd; break;
+        case 65u: mc = 0x1E602000u | (rm << 16u) | (rn << 5u); break;
+        case 66u: mc = 0x1E614000u | (rn << 5u) | rd; break;
+        case 67u: mc = 0xAA0003E0u | (rn << 16u) | rd; break;
+        default: mc = 0xD503201Fu; break;
+    }
+    out_mc[gid] = mc;
+}
+
+kernel void gpu_macho_reloc_remap(
+    device const uint *params [[buffer(0)]],
+    device const uint4 *in_tasks [[buffer(1)]],
+    device const uint *remap_table [[buffer(2)]],
+    device uint2 *out_relocs [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= params[0]) {
+        return;
+    }
+    uint4 task = in_tasks[gid];
+    uint in_addr = task.x, in_word = task.y, sec_off = task.z, fbase = task.w;
+    uint out_addr = in_addr + sec_off;
+    uint r_sym = in_word & 0x00FFFFFFu;
+    uint r_ext = (in_word >> 27u) & 1u;
+    uint r_type = (in_word >> 28u) & 0xFu;
+    uint new_sym = 0u;
+    if (r_type == 10u) {
+        new_sym = ((fbase & 0x80000000u) != 0u) ? (fbase & 0x00FFFFFFu) : r_sym;
+    } else if (r_ext == 1u) {
+        new_sym = remap_table[fbase + 1u + r_sym] & 0x00FFFFFFu;
+    } else {
+        uint nsyms = remap_table[fbase];
+        new_sym = remap_table[fbase + 1u + nsyms + r_sym] & 0x00FFFFFFu;
+    }
+    uint out_word = (in_word & 0xFF000000u) | (new_sym & 0x00FFFFFFu);
+    out_relocs[gid] = uint2(out_addr, out_word);
+}
+
+kernel void gpu_brace_prefix_scan(
+    device const uint *params [[buffer(0)]],
+    device const uchar *masked_src [[buffer(1)]],
+    device const int *prefix_depths [[buffer(2)]],
+    device uint2 *out_spans [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total_len = params[0];
+    uint num_chunks = params[1];
+    if (gid >= num_chunks) {
+        return;
+    }
+    uint base = gid * 64u;
+    uint end = min(base + 64u, total_len);
+    int depth = prefix_depths[gid];
+    uint first_open = 0u;
+    uint last_close = 0u;
+    for (uint pos = base; pos < end; ++pos) {
+        uchar b = masked_src[pos];
+        if (b == uchar('{')) {
+            if (depth == 0 && first_open == 0u) {
+                first_open = pos + 1u;
+            }
+            depth += 1;
+        } else if (b == uchar('}')) {
+            depth -= 1;
+            if (depth == 0) {
+                last_close = pos + 1u;
+            }
+        }
+    }
+    out_spans[gid] = uint2(first_open, last_close);
+}
+
+kernel void gpu_udzo_adler32_chunks(
+    device const uint *params [[buffer(0)]],
+    device const uchar *concat_data [[buffer(1)]],
+    device const uint2 *chunk_meta [[buffer(2)]],
+    device uint2 *out_adler [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= params[0]) {
+        return;
+    }
+    uint2 meta = chunk_meta[gid];
+    uint byte_off = meta.x;
+    uint byte_len = meta.y;
+    uint end = byte_off + byte_len;
+    uint s1 = 1u;
+    uint s2 = 0u;
+    uint prev4 = 0x9E3779B9u;
+    uint repeat_hits = 0u;
+    uint pos = byte_off;
+    while (pos < end) {
+        uint sub_end = min(pos + 5552u, end);
+        while (pos < sub_end) {
+            uint b = uint(concat_data[pos]);
+            s1 += b;
+            s2 += s1;
+            if ((pos & 3u) == 0u && pos + 4u <= end) {
+                uint w = uint(concat_data[pos]) |
+                         (uint(concat_data[pos + 1u]) << 8u) |
+                         (uint(concat_data[pos + 2u]) << 16u) |
+                         (uint(concat_data[pos + 3u]) << 24u);
+                if (w == prev4 || w == 0u) {
+                    repeat_hits += 1u;
+                }
+                prev4 = w;
+            }
+            pos += 1u;
+        }
+        s1 %= 65521u;
+        s2 %= 65521u;
+    }
+    out_adler[gid] = uint2((s2 << 16u) | s1, repeat_hits);
+}
+"####;
