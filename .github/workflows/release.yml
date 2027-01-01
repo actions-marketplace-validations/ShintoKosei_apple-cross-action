@@ -97,7 +97,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install Rust 1.101.0 toolchain
-        uses: dtolnay/rust-toolchain@1.101.0
+        uses: dtolnay/rust-toolchain@1.120.0
         with:
           targets: ${{ matrix.build_wasi == 'true' && 'wasm32-wasip1' || '' }}
 
@@ -279,7 +279,7 @@ jobs:
 
       - name: Setup Rust Darwin targets for Canary A & C
         if: matrix.mode == 'rust_and_dmg'
-        uses: dtolnay/rust-toolchain@1.101.0
+        uses: dtolnay/rust-toolchain@1.120.0
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
